@@ -1,0 +1,29 @@
+{$SITE} {
+	request_body {
+		max_size 10MB
+	}
+
+	# These two carry their own secret and come from Cloudflare and InboxKit, whose addresses change.
+	@callbacks path /api/v1/events/internal /api/v1/webhooks/inboxkit
+	handle @callbacks {
+		reverse_proxy api:8000
+	}
+
+	# Everything else needs the API key and must also come from an address in CLIENT_IPS.
+	@client {
+		path /api/v1/*
+		remote_ip {$CLIENT_IPS}
+	}
+	handle @client {
+		reverse_proxy api:8000
+	}
+
+	# For an uptime check: 503 while the database or Redis is down. The API's own docs pages stay closed.
+	handle /readyz {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		respond 404
+	}
+}

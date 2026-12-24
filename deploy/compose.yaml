@@ -1,0 +1,109 @@
+# Production. From the repository: docker compose -f deploy/compose.yaml --env-file .env up -d --build --wait
+# Only Caddy is reachable from outside. It gets the certificate for SITE by itself. See docs/production.md.
+name: champmail-production
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 20m, max-file: "5"}
+
+x-app: &app
+  build: ../backend
+  image: champmail
+  env_file: ../.env
+  environment:
+    CHAMPMAIL_ENV: production
+    ALLOW_PRIVATE_MAIL_HOSTS: "false"
+    CHAMPMAIL_CLIENT_URL: ${CHAMPMAIL_CLIENT_URL:?set CHAMPMAIL_CLIENT_URL, or bounces and opt-outs reach nobody}
+    DATABASE_URL: postgresql+psycopg://champmail:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/champmail
+    REDIS_URL: redis://redis:6379/0
+    HOME: /tmp
+  user: "65534:65534"
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  networks: [inside]
+  logging: *logging
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      SITE: ${SITE:?set SITE to the host name, such as mail-api.example.com}
+      CLIENT_IPS: ${CLIENT_IPS:?set CLIENT_IPS to the addresses that may use the API}
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
+    depends_on:
+      api: {condition: service_healthy}
+    restart: unless-stopped
+    networks: [inside]
+    logging: *logging
+  api:  # runs the migrations when it starts
+    <<: *app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/healthz', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  worker:  # reads bounces, checks domains and reports events to the client
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      api: {condition: service_healthy}
+  postgres:
+    image: postgres:16-alpine
+    environment: {POSTGRES_USER: champmail, POSTGRES_DB: champmail, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"}
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U champmail"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+    networks: [inside]
+    logging: *logging
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes: ["redis:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+    networks: [inside]
+    logging: *logging
+  backup:  # one copy of the database a day. Unhealthy when the newest is older than 26 hours.
+    image: postgres:16-alpine
+    command: ["sh", "/backup.sh"]
+    environment:
+      PGHOST: postgres
+      PGUSER: champmail
+      PGDATABASE: champmail
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes: ["./backup.sh:/backup.sh:ro", "${BACKUP_DIR:-../backups}:/backups"]
+    healthcheck:
+      test: ["CMD-SHELL", "find /backups -name '*.dump' -mmin -1560 | grep -q ."]
+      interval: 60s
+      start_period: 60s
+      start_interval: 2s
+    depends_on:
+      api: {condition: service_healthy}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    networks: [inside]
+    logging: *logging
+
+networks:
+  inside:
+volumes:
+  postgres:
+  redis:
+  caddy:
