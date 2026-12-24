@@ -133,7 +133,9 @@ def _connect(mb: Mailbox, watch) -> imaplib.IMAP4:
         conn = imaplib.IMAP4(mb.host, mb.port, timeout=IMAP_TIMEOUT_S)
     try:
         mail_login.imap_login(conn, mb.username, mb.secret)
-    except imaplib.IMAP4.error as e:  # raised only for a NO/BAD reply to the login; network faults are OSError
+    except imaplib.IMAP4.abort:  # the server hung up, which says nothing about the login
+        raise
+    except imaplib.IMAP4.error as e:  # a NO or BAD reply to the login; other network faults are OSError
         conn.shutdown()
         raise ImapAuthError(str(e)) from e
     conn.select(mb.folder)
@@ -211,14 +213,16 @@ async def _process_or_skip(session, acc: Mailbox, uid: bytes, raw: bytes) -> Non
 
 
 async def _pause_for_auth_failure(session, acc: Mailbox, err: Exception) -> None:
-    """Pause only this mailbox's sending. WHERE status='active' so a manual pause/retire keeps its own reason."""
+    """Pause only this mailbox's sending. WHERE status='active' so a manual pause/retire keeps its own reason,
+    and WHERE the login is still the refused one, since the owner may have connected again meanwhile."""
     await session.rollback()
     res = await session.execute(
-        update(EmailAccount).where(EmailAccount.id == acc.id, EmailAccount.status == "active")
+        update(EmailAccount).where(EmailAccount.id == acc.id, EmailAccount.status == "active",
+                                   EmailAccount.imap_password_encrypted == acc.login)
         .values(status="paused", status_reason=f"{IMAP_AUTH_REASON}: {err}"[:500])
     )
     await session.commit()
-    log.error("IMAP authentication failed for %s: %s", acc.email, "sending paused" if res.rowcount else "already not active, left as is")
+    log.error("IMAP authentication failed for %s: %s", acc.email, "sending paused" if res.rowcount else "already not active or signed in again, left as is")
 
 
 async def _unlock(session, store: asyncio.Lock, acc: Mailbox) -> Mailbox:
@@ -229,11 +233,16 @@ async def _unlock(session, store: asyncio.Lock, acc: Mailbox) -> Mailbox:
         raise ImapAuthError(str(e)) from e
     if renewed:
         async with store:  # only over the login it came from: the owner may have connected again meanwhile
-            await session.execute(
-                update(EmailAccount).where(EmailAccount.id == acc.id, EmailAccount.imap_password_encrypted == acc.login)
-                .values(smtp_password_encrypted=renewed, imap_password_encrypted=renewed))
-            await session.commit()
-    return replace(acc, secret=secret)
+            try:
+                await session.execute(
+                    update(EmailAccount)
+                    .where(EmailAccount.id == acc.id, EmailAccount.imap_password_encrypted == acc.login)
+                    .values(smtp_password_encrypted=renewed, imap_password_encrypted=renewed))
+                await session.commit()
+            except Exception:  # the other visits share this session
+                await session.rollback()
+                raise
+    return replace(acc, secret=secret, login=renewed or acc.login)
 
 
 async def poll_all(session) -> int:
