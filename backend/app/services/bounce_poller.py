@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import email
-from email import policy
+from email.policy import EmailPolicy
 import hashlib
 import imaplib
 import logging
@@ -19,6 +19,7 @@ import ssl
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.crypto import decrypt_secret
 from app.models.bounce import Bounce
@@ -50,30 +51,47 @@ class Dsn:
     diagnostic: str | None
 
 
-def _bare(mid) -> str | None:
+class _Careful(EmailPolicy):
+    """Limits each header: the time Python's reader takes grows with the square of its length."""
+
+    def header_source_parse(self, sourcelines):
+        name, value = super().header_source_parse(sourcelines)
+        return name, value[:4000]
+
+
+def _field(part, name: str) -> str:
+    """One header as text PostgreSQL can hold. Python's reader raises on some, such as Message-ID: <>."""
+    try:
+        value = str(part.get(name) or "")
+    except Exception:
+        value = next((str(v) for k, v in part.raw_items() if k.lower() == name.lower()), "")
+    return " ".join(value.replace("\x00", "").encode("utf-8", "replace").decode().split())
+
+
+def _bare(mid: str) -> str | None:
     # services/send.py returns (and clients store) the id without angle brackets.
-    return str(mid or "").strip().strip("<>") or None
+    return mid.strip("<> ")[:998] or None
 
 
 def parse_dsn(raw: bytes) -> Dsn | None:
     """Parse an RFC 3464 DSN. Returns None for anything that is not a failed/delayed DSN."""
-    msg = email.message_from_bytes(raw, policy=policy.default)
+    msg = email.message_from_bytes(raw, policy=_Careful())
     status = recipient = diagnostic = message_id = action = None
     for part in msg.walk():
         ctype = part.get_content_type()
         if ctype == "message/delivery-status" and status is None:
             for block in part.get_payload():  # first block is per-message, the rest per-recipient
-                m = _STATUS.match(str(block.get("Status", "")).strip())
+                m = _STATUS.match(_field(block, "Status"))
                 if m:
                     status = m.group(0)
-                    recipient = str(block.get("Final-Recipient", "")).split(";")[-1].strip() or None
-                    diagnostic = str(block.get("Diagnostic-Code", "")).strip() or None
-                    action = str(block.get("Action", "")).strip().lower()
+                    recipient = _field(block, "Final-Recipient").split(";")[-1].strip()[:255] or None
+                    diagnostic = _field(block, "Diagnostic-Code") or None
+                    action = _field(block, "Action").lower()
                     break
         elif ctype == "message/rfc822" and message_id is None:
-            message_id = _bare(part.get_payload()[0].get("Message-ID"))
+            message_id = _bare(_field(part.get_payload()[0], "Message-ID"))
         elif ctype == "text/rfc822-headers" and message_id is None:
-            message_id = _bare(email.message_from_string(part.get_payload()).get("Message-ID"))
+            message_id = _bare(_field(email.message_from_string(part.get_payload(), policy=_Careful()), "Message-ID"))
     if status is None:
         return None
     if status[0] == "2":  # a receipt, never a bounce; only Action: delivered says the recipient's server took it
@@ -181,6 +199,17 @@ async def process_dsn(session, account_id, raw: bytes) -> str | None:
     return dsn.kind
 
 
+async def _process_or_skip(session, acc: Mailbox, uid: bytes, raw: bytes) -> None:
+    """Anyone can send a report. An odd one is logged and marked seen, never in the way of the next."""
+    try:
+        await process_dsn(session, acc.id, raw)
+    except (OperationalError, InterfaceError):  # the database is away: every report waits for the next visit
+        raise
+    except Exception as e:
+        await session.rollback()
+        log.error("bounce report %s in %s could not be read and was skipped: %s", uid, acc.email, type(e).__name__)
+
+
 async def _pause_for_auth_failure(session, acc: Mailbox, err: Exception) -> None:
     """Pause only this mailbox's sending. WHERE status='active' so a manual pause/retire keeps its own reason."""
     await session.rollback()
@@ -216,8 +245,8 @@ async def poll_all(session) -> int:
                 dsns = await asyncio.to_thread(_fetch_dsns, acc)
                 async with store:
                     try:
-                        for _, raw in dsns:
-                            await process_dsn(session, acc.id, raw)
+                        for uid, raw in dsns:
+                            await _process_or_skip(session, acc, uid, raw)
                     except Exception:
                         await session.rollback()
                         raise

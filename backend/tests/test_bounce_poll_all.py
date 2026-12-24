@@ -3,6 +3,7 @@
 The real-server version of this lives in test_gate5_imap.py.
 """
 import imaplib
+import time
 import os
 import uuid
 
@@ -203,3 +204,74 @@ def test_only_a_few_mailboxes_are_held_at_a_time(monkeypatch):
         await world(Session, [f"g{i}.test" for i in range(20)])
         return await poll(Session)
     assert run(go) == 20 and max(most) <= bp.PARALLEL
+
+
+def _status_only(**fields):
+    lines = "\n".join(f"{k.replace('_', '-')}: {v}" for k, v in fields.items())
+    return dsn("5.1.1", orig_id="<odd-1@champmail.test>").replace(b"Diagnostic-Code: ", lines.encode() + b"\nX: ", 1)
+
+
+def _returned(orig_id):  # the whole email comes back, not only its headers
+    return dsn("5.1.1", orig_id=orig_id).replace(b"text/rfc822-headers", b"message/rfc822")
+
+
+ODD = {
+    "empty id": _returned("<>"),
+    "literal id": _returned("<[1234]@x.test>"),
+    "nul": _status_only(Diagnostic_Code="smtp; a\x00b"),
+    "long recipient": dsn("5.1.1").replace(b"bob@example.com", b"b" * 3000 + b"@example.com"),
+    "not a report": b'Content-Type: multipart/report; boundary="b"\n\n--b\nContent-Type: message/delivery-status\n\n--b--\n',
+    "half a character": _status_only(Diagnostic_Code="smtp; x").replace(b"smtp; x", b"smtp; \xed\xa0\x80"),
+}
+
+
+class OddImap(FakeImap):
+    odd, seen = b"", []
+
+    def uid(self, cmd, *args):
+        if cmd == "SEARCH":
+            return "OK", [b"1 2"]
+        if cmd == "FETCH":
+            return "OK", [(b"x", self.odd if args[0] == b"1" else dsn("5.1.1", orig_id="<good.test-1@champmail.test>"))]
+        OddImap.seen.append(args[0])
+        return "OK", [b""]
+
+
+def odd_then_good(monkeypatch, raw):
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", OddImap)
+    OddImap.odd, OddImap.seen = raw, []
+
+    async def go(Session):
+        await world(Session, ["good.test"])
+        await poll(Session)
+        return [r.message_id for r in await outbox(Session)]
+    assert run(go) == ["good.test-1@champmail.test"]
+    assert OddImap.seen == [b"1", b"2"]
+
+
+@pytest.mark.parametrize("raw", ODD.values(), ids=ODD)
+def test_an_odd_report_does_not_stop_the_good_one_behind_it(monkeypatch, raw):
+    odd_then_good(monkeypatch, raw)
+
+
+def test_a_report_that_cannot_be_read_at_all_is_skipped(monkeypatch, caplog):
+    real = bp.parse_dsn
+
+    def parse(raw):
+        if raw == b"broken":
+            raise RecursionError
+        return real(raw)
+    monkeypatch.setattr(bp, "parse_dsn", parse)
+    odd_then_good(monkeypatch, b"broken")
+    assert "could not be read" in caplog.text
+
+
+@pytest.mark.parametrize("raw", [
+    b"From: " + b'"a" ' * 60_000 + b"\n" + dsn("5.1.1"),
+    dsn("5.1.1", orig_id="<" + "a." * 120_000 + "@x>"),
+    b"Content-Type: multipart/report; " + b"a=b; " * 50_000 + b"\n\nhi",
+])
+def test_no_report_keeps_the_reader_busy(raw):
+    started = time.monotonic()
+    bp.parse_dsn(raw)
+    assert time.monotonic() - started < 2
