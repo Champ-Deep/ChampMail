@@ -168,3 +168,38 @@ def test_a_manually_paused_mailbox_is_still_polled_so_its_bounces_are_not_lost()
         return await poll(Session), await outbox(Session), (await box(Session, id)).status
     total, rows, status = run(go)
     assert total == 1 and len(rows) == 1 and status == "paused"
+
+
+class BigImap(FakeImap):
+    """Its server sends far more than it is asked for."""
+    asked = []
+
+    def uid(self, cmd, *args):
+        if cmd == "SEARCH":
+            return "OK", [b" ".join(b"%d" % i for i in range(1, 201))]
+        if cmd == "FETCH":
+            BigImap.asked.append(args[1])
+            return "OK", [(b"x", dsn("5.1.1", orig_id=f"<{self.host}-1@champmail.test>") + b"x" * 3_000_000)]
+        return "OK", [b""]
+
+
+def test_one_mailbox_cannot_fill_the_memory(monkeypatch):
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", BigImap)
+    BigImap.asked = []
+    mb = bp.Mailbox("id", "a@x.test", "good.test", 993, True, "u", "pw", "INBOX")
+    seen = bp._fetch_dsns(mb)
+    assert set(BigImap.asked) == {f"(BODY.PEEK[]<0.{bp.MAX_DSN}>)"}
+    assert sum(len(raw) for _, raw in seen) < bp.MAX_VISIT + bp.MAX_DSN and len(seen) < 200
+    assert bp.parse_dsn(seen[0][1]).message_id == "good.test-1@champmail.test"  # the start is enough
+
+
+def test_only_a_few_mailboxes_are_held_at_a_time(monkeypatch):
+    held, most = set(), []
+    fetch, mark = bp._fetch_dsns, bp._mark_seen
+    monkeypatch.setattr(bp, "_fetch_dsns", lambda acc: (held.add(acc.id), most.append(len(held)), fetch(acc))[2])
+    monkeypatch.setattr(bp, "_mark_seen", lambda acc, uids: (mark(acc, uids), held.discard(acc.id))[0])
+
+    async def go(Session):
+        await world(Session, [f"g{i}.test" for i in range(20)])
+        return await poll(Session)
+    assert run(go) == 20 and max(most) <= bp.PARALLEL

@@ -35,7 +35,9 @@ _SEARCH = '(UNSEEN HEADER Content-Type "report-type=delivery-status")'
 IMAP_TIMEOUT_S = 20  # socket timeout per IMAP operation: a hung server cannot stall the whole poll
 POLL_TOTAL_S = 60  # for one whole visit: a server that drips cannot hold it open
 MAX_DSNS = 200  # per visit; the rest stays unseen for the next one
-PARALLEL = 8  # mailboxes read at the same time, so a slow server does not hold up the others
+MAX_DSN = 256_000  # bytes read of one report: what it says comes first, the returned email after it
+MAX_VISIT = 5_000_000  # bytes kept from one mailbox, whatever its server says; the rest waits as well
+PARALLEL = 8  # mailboxes held at the same time, so a slow server does not hold up the others
 IMAP_AUTH_REASON = "imap_auth_failed"
 
 
@@ -126,10 +128,14 @@ def _fetch_dsns(acc: Mailbox) -> list[tuple[bytes, bytes]]:
         conn = _connect(acc, watch)
         try:
             _, data = conn.uid("SEARCH", None, _SEARCH)
-            out = []
+            out, size = [], 0
             for uid in data[0].split()[:MAX_DSNS]:
-                _, msgs = conn.uid("FETCH", uid, "(BODY.PEEK[])")
-                out.append((uid, msgs[0][1]))
+                _, msgs = conn.uid("FETCH", uid, f"(BODY.PEEK[]<0.{MAX_DSN}>)")
+                raw = msgs[0][1][:MAX_DSN]  # a server can answer with more than it was asked for
+                size += len(raw)
+                out.append((uid, raw))
+                if size >= MAX_VISIT:
+                    break
             return out
         finally:
             conn.logout()
@@ -175,14 +181,6 @@ async def process_dsn(session, account_id, raw: bytes) -> str | None:
     return dsn.kind
 
 
-async def poll_account(session, acc: Mailbox, dsns: list[tuple[bytes, bytes]]) -> int:
-    for _, raw in dsns:
-        await process_dsn(session, acc.id, raw)
-    if dsns:
-        await asyncio.to_thread(_mark_seen, acc, [uid for uid, _ in dsns])
-    return len(dsns)
-
-
 async def _pause_for_auth_failure(session, acc: Mailbox, err: Exception) -> None:
     """Pause only this mailbox's sending. WHERE status='active' so a manual pause/retire keeps its own reason."""
     await session.rollback()
@@ -210,20 +208,26 @@ async def poll_all(session) -> int:
             boxes.append(_snapshot(acc))
         except Exception:  # e.g. an undecryptable password: skip that mailbox only
             log.exception("bounce poll skipped %s", acc.email)
-    turn = asyncio.Semaphore(PARALLEL)
+    turn, store = asyncio.Semaphore(PARALLEL), asyncio.Lock()  # one session, so one at a time stores
 
-    async def look(acc):
-        async with turn:
-            return await asyncio.to_thread(_fetch_dsns, acc)
-    looks = [asyncio.create_task(look(acc)) for acc in boxes]
-    await asyncio.gather(*looks, return_exceptions=True)
-    total = 0
-    for acc, seen in zip(boxes, looks):
-        try:
-            total += await poll_account(session, acc, seen.result())
-        except ImapAuthError as e:
-            await _pause_for_auth_failure(session, acc, e)
-        except Exception:  # one broken mailbox must not stop the others
-            log.exception("bounce poll failed for %s", acc.email)
-            await session.rollback()
-    return total
+    async def visit(acc) -> int:
+        async with turn:  # held until its reports are stored, so few mailboxes are in memory at once
+            try:
+                dsns = await asyncio.to_thread(_fetch_dsns, acc)
+                async with store:
+                    try:
+                        for _, raw in dsns:
+                            await process_dsn(session, acc.id, raw)
+                    except Exception:
+                        await session.rollback()
+                        raise
+                if dsns:
+                    await asyncio.to_thread(_mark_seen, acc, [uid for uid, _ in dsns])
+                return len(dsns)
+            except ImapAuthError as e:
+                async with store:
+                    await _pause_for_auth_failure(session, acc, e)
+            except Exception:  # one broken mailbox must not stop the others
+                log.exception("bounce poll failed for %s", acc.email)
+            return 0
+    return sum(await asyncio.gather(*(visit(acc) for acc in boxes)))
