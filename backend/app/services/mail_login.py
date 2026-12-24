@@ -42,7 +42,7 @@ def public_address(host: str, port: int) -> str:
     try:
         rows = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError) as e:
-        raise HostRefused("host not found") from e
+        raise HostRefused("host was not found") from e
     found = sorted({row[4][0] for row in rows}, key=lambda a: ":" in a)
     for address in found if not get_settings().allow_private_mail_hosts else ():
         ip = ipaddress.ip_address(address.split("%")[0])
