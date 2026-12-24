@@ -43,14 +43,18 @@ The `backup` service copies the database when it starts and then once a day, to 
 The copies are on the same server, so copy that folder to another place each day. They hold personal data.
 Keep `EMAIL_ENCRYPTION_KEY` and `TRACKING_SECRET` in a third place: without the first, the mailbox logins in a backup cannot be read.
 
-To put a copy back. This replaces everything in the database:
+The folder must belong to root: `sudo chown root: backups`. Otherwise the log says "backup failed".
+
+To put a copy back:
 
 ```sh
 $C stop api worker backup
-$C run --rm --no-deps -T --entrypoint sh backup -c \
-  'dropdb --force champmail && createdb champmail && pg_restore --exit-on-error -d champmail /backups/<name>.dump'
-$C up -d --wait
+$C run --rm --no-deps -T --entrypoint sh backup /restore.sh <name>.dump && $C up -d --wait
 ```
+
+A wrong name or a broken copy changes nothing: the command stops with an error, and `$C up -d --wait` goes on with the database as it was.
+After a restore the old database stays beside the new one, under the name the command prints. Once someone has checked the result, remove it:
+`$C exec postgres dropdb -U champmail <that name>`.
 
 Emails sent after the copy was made are unknown to it. Before the client sends again, check that it does not ask for those a second time.
 
@@ -58,7 +62,7 @@ Emails sent after the copy was made are unknown to it. Before the client sends a
 
 ```sh
 $C restart backup          # a fresh copy first
-$C logs --tail 1 backup    # says "saved"
+$C logs --tail 1 backup    # "saved", with the time of just now (UTC) in the name
 git pull && $C up -d --build --wait
 ```
 
