@@ -230,6 +230,18 @@ def test_a_new_sign_in_is_not_overwritten_by_the_renewal_of_the_old_one(client, 
         async with Session() as s:
             await bounce_poller.poll_all(s)
         assert (await the_box(Session)).imap_password_encrypted == newer
+
+        def refused(*_):
+            raise bounce_poller.ImapAuthError("refused")
+        monkeypatch.setattr(bounce_poller, "_fetch_dsns", refused)
+        # What the server says of the old login does not count against the newer one.
+        for wait, world.refresh, status in ((slow, "newer", "active"), (unlock, "newest", "paused")):
+            monkeypatch.setattr(mail_oauth, "unlock", wait)
+            mail_oauth._held.clear()
+            newer = encrypt_secret({"provider": "microsoft", "refresh_token": "newest"})
+            async with Session() as s:
+                await bounce_poller.poll_all(s)
+            assert (await the_box(Session)).status == status
     scenario(client, check)
 
 

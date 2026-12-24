@@ -8,7 +8,7 @@ import os
 import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.crypto import encrypt_secret
 from app.models import EmailAccount, Domain
@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL"), reason=
 
 
 class FakeImap:
-    """Hosts: bad.test refuses the login, down.test is unreachable, anything else serves one unseen DSN."""
+    """Hosts: bad.test refuses the login, busy.test hangs up on it, down.test is unreachable, anything else serves one unseen DSN."""
     opened: list = []
     timeouts: list = []
 
@@ -36,6 +36,8 @@ class FakeImap:
     def login(self, user, password):
         if self.host == "bad.test":
             raise imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials")
+        if self.host == "busy.test":
+            raise imaplib.IMAP4.abort("socket error: EOF")
 
     def shutdown(self):
         pass
@@ -92,18 +94,35 @@ async def world(Session, hosts):
 
 def test_broken_first_mailbox_does_not_stop_the_second_and_is_paused_only_on_auth_failure():
     async def go(Session):
-        dom, ids = await world(Session, ["bad.test", "down.test", "good.test"])
+        dom, ids = await world(Session, ["bad.test", "busy.test", "down.test", "good.test"])
         total = await poll(Session)
         return total, {h: await box(Session, i) for h, i in ids.items()}, await outbox(Session)
     total, boxes, rows = run(go)
-    assert set(FakeImap.opened) == {"bad.test", "down.test", "good.test"}  # read side by side
+    assert set(FakeImap.opened) == {"bad.test", "busy.test", "down.test", "good.test"}  # read side by side
     assert total == 1 and [(r.event_type, r.message_id) for r in rows] == [("bounced", "good.test-1@champmail.test")]
     bad = boxes["bad.test"]
     assert bad.status == "paused" and bad.status_reason.startswith("imap_auth_failed: ")
     assert "AUTHENTICATIONFAILED" in bad.status_reason
-    # unreachable server is NOT an auth failure; healthy box untouched
-    assert (boxes["down.test"].status, boxes["down.test"].status_reason) == ("active", None)
+    # a server that is away or hangs up is NOT an auth failure; healthy box untouched
+    for host in ("down.test", "busy.test"):
+        assert (boxes[host].status, boxes[host].status_reason) == ("active", None)
     assert (boxes["good.test"].status, boxes["good.test"].status_reason) == ("active", None)
+
+
+def test_a_login_that_cannot_be_stored_does_not_break_the_next_mailbox(monkeypatch):
+    async def go(Session):
+        _, ids = await world(Session, ["one.test", "good.test"])
+        first = (await box(Session, ids["one.test"])).imap_password_encrypted
+        async with Session() as s:
+            await s.execute(text("ALTER TABLE email_accounts ADD CHECK (imap_password_encrypted <> 'refused')"))
+            await s.commit()
+
+        async def unlock(stored):
+            return "pw", "refused" if stored == first else None
+        monkeypatch.setattr(bp.mail_oauth, "unlock", unlock)
+        return await poll(Session), await outbox(Session)
+    total, rows = run(go)
+    assert total == 1 and [r.message_id for r in rows] == ["good.test-1@champmail.test"]
 
 
 def test_imap_connection_uses_a_timeout():
