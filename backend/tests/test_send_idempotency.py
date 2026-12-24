@@ -168,8 +168,12 @@ def test_concurrent_same_key_submits_at_most_once(monkeypatch, selector):
 
 # --- SMTP ambiguity -----------------------------------------------------------
 
-def test_accepted_then_timeout_is_unknown_and_never_retransmitted(monkeypatch):
-    smtp = Smtp(lose_ack=aiosmtplib.SMTPReadTimeoutError("ack lost"))
+@pytest.mark.parametrize("lost", [
+    aiosmtplib.SMTPReadTimeoutError("ack lost"),
+    aiosmtplib.SMTPDataError(-1, "Malformed SMTP response"),  # an answer nobody can read is not a refusal
+], ids=["timeout", "unreadable"])
+def test_accepted_then_lost_answer_is_unknown_and_never_retransmitted(monkeypatch, lost):
+    smtp = Smtp(lose_ack=lost)
 
     async def go(Session):
         await seed(Session, n=2)

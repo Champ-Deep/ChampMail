@@ -284,10 +284,13 @@ def is_definite_refusal(exc: BaseException) -> bool:
 
     Connect failures, auth/sender/recipient refusals and explicit 4xx/5xx replies qualify.
     Timeouts, disconnects and anything unrecognised may have happened after the server took the
-    message, so they are ambiguous: the slot stays spent and nothing is retransmitted.
+    message, so they are ambiguous: the slot stays spent and nothing is retransmitted. The same goes
+    for an answer that cannot be read, which aiosmtplib raises as a response with the code -1.
     """
-    return isinstance(exc, (NotAttempted, aiosmtplib.SMTPConnectError, aiosmtplib.SMTPResponseException,
-                            aiosmtplib.SMTPRecipientsRefused, aiosmtplib.SMTPNotSupported))
+    if isinstance(exc, (NotAttempted, aiosmtplib.SMTPConnectError, aiosmtplib.SMTPRecipientsRefused,
+                        aiosmtplib.SMTPNotSupported)):
+        return True
+    return isinstance(exc, aiosmtplib.SMTPResponseException) and exc.code >= 400
 
 
 async def _diagnose(session, mailbox_id, email, brand_id, domain_id, now, today, canary=False) -> SendRefused:
