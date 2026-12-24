@@ -7,7 +7,7 @@ from sqlalchemy import select
 from app.config import get_settings
 from app.crypto import decrypt_secret
 from app.models import Domain, EmailAccount
-from app.services import mail_login
+from app.services import domain_proof, mail_login
 from app.services import send as svc
 from tests.test_send import HARBINGER, run
 
@@ -15,13 +15,34 @@ BODY = {"brand_id": "b1", "email": "Mira@Acme-Mail.com", "smtp_host": "smtp.acme
         "imap_host": "imap.acme-mail.com", "imap_port": 993, "username": "mira", "password": "s3cret-pw", "cap": 5}
 
 
+class Dns(dict):
+    """TXT records by name. `prove` publishes what this brand was asked for; `down` is a resolver without an answer."""
+    down = False
+
+    def prove(self, domain, brand="b1"):
+        want = domain_proof.record(brand, domain)
+        self.setdefault(want["name"], []).append(want["value"])
+
+    async def __call__(self, name, rtype):
+        return None if self.down else self.get(name, [])
+
+
 @pytest.fixture
-def logins(monkeypatch):
-    """Records sign-ins; set logins.error to make the servers refuse."""
+def dns(monkeypatch):
+    monkeypatch.setenv("EMAIL_ENCRYPTION_KEY", "test-encryption-key")
+    zone = Dns()
+    monkeypatch.setattr(domain_proof, "lookup", zone)
+    return zone
+
+
+@pytest.fixture
+def logins(monkeypatch, dns):
+    """Records sign-ins; set logins.error to make the servers refuse. acme-mail.com is proven for b1."""
     class Logins(list):
         error = None
 
     seen = Logins()
+    dns.prove("acme-mail.com")
 
     async def sign_in(**kw):
         seen.append(kw)
@@ -102,7 +123,7 @@ def test_connecting_again_gives_a_new_password_and_ends_a_login_pause(client, lo
 
 
 @pytest.mark.parametrize("change", [
-    {"email": "a@gmail.com"}, {"email": "nope"}, {"email": "a@b"}, {"smtp_host": "127.0.0.1"}, {"smtp_host": "localhost"},
+    {"email": "a@gmail.com"}, {"email": "a@yahoo.co.in"}, {"email": "a@outlook.in"}, {"email": "nope"}, {"email": "a@b"}, {"smtp_host": "127.0.0.1"}, {"smtp_host": "localhost"},
     {"smtp_port": 25}, {"smtp_port": 6379}, {"imap_port": 143}, {"cap": 0}, {"cap": 201}, {"password": ""}, {"brand_id": ""}])
 def test_bad_input_never_reaches_a_mail_server(client, logins, change):
     async def check(c, Session):
@@ -111,7 +132,8 @@ def test_bad_input_never_reaches_a_mail_server(client, logins, change):
     scenario(client, check)
 
 
-@pytest.mark.parametrize("address", ["127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "::ffff:192.168.0.4", "100.64.0.1", "0.0.0.0"])
+@pytest.mark.parametrize("address", ["127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "::ffff:192.168.0.4", "100.64.0.1", "0.0.0.0",
+                                     "64:ff9b::7f00:1", "2002:a00:1::"])
 def test_private_addresses_are_refused_at_login_and_at_send(monkeypatch, address):
     family = 10 if ":" in address else 2
     monkeypatch.setattr(mail_login.socket, "getaddrinfo", lambda *a, **k: [(family, 1, 6, "", (address, 587))])
@@ -167,4 +189,139 @@ def test_connect_against_real_mail_servers(client, monkeypatch):
         assert r.status_code == 201, r.text
         sent = await c.post("/api/v1/send", json={**HARBINGER, "brand_id": "b1", "to": "box@own.example"})
         assert sent.status_code == 200, sent.text
+    scenario(client, check)
+
+
+def test_a_login_alone_does_not_give_anyone_a_domain(client, logins, dns):
+    """The caller names the servers, so its own server can accept any login for any address."""
+    async def check(c, Session):
+        theft = {**BODY, "email": "ceo@victim-corp.com", "smtp_host": "smtp.evil.com", "imap_host": "imap.evil.com"}
+        r = await c.post("/api/v1/mailboxes", json=theft)
+        assert (r.status_code, r.json()["code"]) == (422, "domain_unproven") and not logins
+        asked = r.json()["record"]
+        assert asked["name"] == "_champmail.victim-corp.com" and asked["value"].startswith("champmail-verify=")
+        async with Session() as s:
+            assert not (await s.execute(select(Domain))).all()
+        dns.prove("victim-corp.com", "b2")  # the owner's record says nothing about the thief
+        assert (await c.post("/api/v1/mailboxes", json=theft)).json()["code"] == "domain_unproven"
+        assert (await c.post("/api/v1/mailboxes", json={**theft, "brand_id": "b2"})).status_code == 201
+        dns.down = True
+        other = await c.post("/api/v1/mailboxes", json={**theft, "email": "a@slow-dns.com"})
+        assert (other.status_code, other.json()["code"]) == (503, "dns_unavailable")
+        again = await c.post("/api/v1/mailboxes", json={**theft, "brand_id": "b2", "password": "newer"})
+        assert again.status_code == 201  # a domain already held needs no second proof
+    scenario(client, check)
+
+
+def test_an_operator_frees_a_domain_for_its_owner(client, logins, dns):
+    async def check(c, Session):
+        old = (await c.post("/api/v1/mailboxes", json=BODY)).json()
+        dns.prove("acme-mail.com", "b2")
+        theirs = {**BODY, "brand_id": "b2"}
+        assert (await c.post("/api/v1/mailboxes", json=theirs)).json()["code"] == "domain_taken"
+        path = f"/api/v1/domains/{old['domain_id']}/release"
+        assert (await c.post(path, json={})).status_code == 422
+        r = await c.post(path, json={"reason": "wrong brand"})
+        assert r.status_code == 200, r.text
+        assert (await c.post(path, json={"reason": "again"})).status_code == 409
+        async with Session() as s:
+            m = await s.get(EmailAccount, __import__("uuid").UUID(old["id"]))
+            assert m.status == "retired" and not m.smtp_password_encrypted and not m.imap_password_encrypted
+        new = await c.post("/api/v1/mailboxes", json=theirs)
+        assert new.status_code == 201 and new.json()["id"] != old["id"] and new.json()["status"] == "active"
+    scenario(client, check)
+
+
+def test_the_connection_goes_to_the_checked_address_with_the_names_certificate(monkeypatch, tmp_path):
+    """DNS that changes its answer after the check gets no second question, and a wrong name is still refused."""
+    import datetime as dt
+    import ssl
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    key, name = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "good.test")])
+    today = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(1)
+            .not_valid_before(today - dt.timedelta(days=1)).not_valid_after(today + dt.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("good.test")]), False)
+            .add_extension(x509.BasicConstraints(True, None), True).sign(key, hashes.SHA256()))
+    pem = tmp_path / "pem"
+    pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    asked = []
+
+    def address(host, port):
+        asked.append(host)
+        return "127.0.0.1"
+    monkeypatch.setattr(mail_login, "public_address", address)
+    monkeypatch.setattr(mail_login._NamedContext, "load_default_certs", lambda self: self.load_verify_locations(pem))
+
+    async def go(host):
+        async def serve(r, w):
+            w.write(b"220 hi\r\n")
+            while line := await r.readline():
+                w.write(b"250-hi\r\n250 AUTH PLAIN\r\n" if line[:4] == b"EHLO" else b"235 ok\r\n")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(pem)
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=ctx)
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(mail_login, "smtp_tls", lambda p: {"use_tls": True, "start_tls": False})
+        try:
+            await mail_login._smtp(host, port, "u", "p")
+        finally:
+            server.close()
+    asyncio.run(go("good.test"))
+    assert asked == ["good.test"]
+    with pytest.raises(mail_login.LoginFailed):
+        asyncio.run(go("other.test"))
+
+
+def test_a_server_that_drips_cannot_hold_a_login(monkeypatch):
+    import socket
+    import threading
+    import time
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            for _ in range(200):
+                try:
+                    conn.sendall(b"*")
+                except OSError:
+                    return
+                time.sleep(0.05)
+    threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setattr(mail_login, "TOTAL_S", 0.5)
+    monkeypatch.setattr(get_settings(), "allow_private_mail_hosts", True)
+    began = time.monotonic()
+    with listener, pytest.raises(mail_login.LoginFailed) as e:
+        mail_login._imap("127.0.0.1", listener.getsockname()[1], "u", "p")
+    assert e.value.code == "imap_unreachable" and time.monotonic() - began < 2
+
+
+def test_what_became_of_a_send(client, logins, monkeypatch):
+    from datetime import datetime, timedelta
+    from app.models import SendDispatch
+
+    async def check(c, Session):
+        box = (await c.post("/api/v1/mailboxes", json=BODY)).json()
+
+        async def smtp(mailbox, msg):
+            pass
+        monkeypatch.setattr(svc, "submit_smtp", smtp)
+
+        async def ask():
+            return (await c.get("/api/v1/send/outcome", params={"key": "k 1:0"})).json()
+        assert await ask() == {"state": "none"}
+        sent = await c.post("/api/v1/send", json={**HARBINGER, "mailbox_id": box["id"], "brand_id": "b1", "idempotency_key": "k 1:0"})
+        assert sent.status_code == 200, sent.text
+        assert await ask() == {"state": "sent", "message_id": sent.json()["message_id"], "response": sent.json()}
+        for age, state in ((1, "sending"), (30, "unknown")):
+            async with Session() as s:
+                row = (await s.execute(select(SendDispatch))).scalar_one()
+                row.status, row.updated_at = "sending", datetime.utcnow() - timedelta(minutes=age)
+                await s.commit()
+            assert (await ask())["state"] == state
+        assert (await c.get("/api/v1/send/outcome", params={"key": "x"}, headers={"X-API-Key": "no"})).status_code == 401
     scenario(client, check)

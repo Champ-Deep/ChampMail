@@ -10,17 +10,29 @@
 | `username`, `password` | One login for both servers. The password is encrypted at rest and never returned. |
 | `cap` | Emails a day, 1 to 200, default 5. A caller that warms mailboxes up raises it with `PATCH`. |
 
-- ChampMail signs in to both servers first. If either refuses, nothing is stored.
+- The first mailbox of a domain needs proof that the brand controls the domain. Without it the answer is 422
+  `domain_unproven` with `record`: a TXT record (`name`, `value`) to add to the domain's DNS. Then send the same request
+  again. Later mailboxes of that domain and new passwords need no record.
+- ChampMail signs in to both servers next. If either refuses, nothing is stored.
 - Sending the same address again replaces its login. It also ends a pause that a wrong password caused, and no other pause.
 - 201 returns the mailbox as in `GET /mailboxes`, plus `domain_id`.
-- 422 codes: `public_domain`, `smtp_login_failed`, `smtp_unreachable`, `imap_login_failed`, `imap_unreachable`.
-- 409 codes: `domain_taken`, `domain_retired`, `mailbox_exists`.
+- 422 codes: `public_domain`, `domain_unproven`, `smtp_login_failed`, `smtp_unreachable`, `imap_login_failed`, `imap_unreachable`.
+- 409 codes: `domain_taken`, `domain_retired`, `mailbox_exists`. 503 `dns_unavailable`: the domain's DNS did not answer.
+
+`POST /api/v1/domains/{id}/release` with a `reason` is for the operator: it takes a domain and its mailboxes away from a
+brand, so another brand that proves the domain can connect it. History stays, the stored logins are erased.
 
 Hosts must be public and must hold a valid certificate for their name. This is checked at connect time, before each
-send and before each inbox read. `ALLOW_PRIVATE_MAIL_HOSTS=true` lifts it for a local test stack, and production
+send and before each inbox read, and the connection goes to the address that was checked. A server that answers too
+slowly is cut off. `ALLOW_PRIVATE_MAIL_HOSTS=true` lifts it for a local test stack, and production
 refuses to start with it.
 
-ChampMail does not prove that the caller owns the domain. It proves that the mailbox accepts the login.
+A bounce or delivery report counts only when it arrives in the mailbox that sent the message.
+
+# What became of a send
+
+`GET /api/v1/send/outcome?key=<idempotency key>` answers `state`: `none`, `sending`, `sent`, `failed` or `unknown`, for a
+caller that lost the answer to `POST /send`. `sent` comes with the original answer in `response`. It never sends anything.
 
 # Follow-ups in the same thread
 

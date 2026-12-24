@@ -23,6 +23,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.crypto import decrypt_secret
 from app.models.bounce import Bounce
 from app.models.email_account import EmailAccount
+from app.models.send_dispatch import SendDispatch
 from app.services import mail_login
 from app.services.outbound_events import UnknownDispatch, emit
 
@@ -32,6 +33,9 @@ _STATUS = re.compile(r"([245])\.\d{1,3}\.\d{1,3}")
 # Server-side filter so non-DSN mail is never downloaded or marked read.
 _SEARCH = '(UNSEEN HEADER Content-Type "report-type=delivery-status")'
 IMAP_TIMEOUT_S = 20  # socket timeout per IMAP operation: a hung server cannot stall the whole poll
+POLL_TOTAL_S = 60  # for one whole visit: a server that drips cannot hold it open
+MAX_DSNS = 200  # per visit; the rest stays unseen for the next one
+PARALLEL = 8  # mailboxes read at the same time, so a slow server does not hold up the others
 IMAP_AUTH_REASON = "imap_auth_failed"
 
 
@@ -100,10 +104,10 @@ class ImapAuthError(Exception):
     """The server refused this mailbox's credentials (as opposed to being unreachable or slow)."""
 
 
-def _connect(mb: Mailbox) -> imaplib.IMAP4:
+def _connect(mb: Mailbox, watch) -> imaplib.IMAP4:
     if mb.own:
-        mail_login.check_public(mb.host, mb.port)
-    if mb.ssl:  # imaplib checks no certificate unless it is given a context that does
+        conn = mail_login.open_imap(mb.host, mb.port, watch, timeout=IMAP_TIMEOUT_S)
+    elif mb.ssl:  # imaplib checks no certificate unless it is given a context that does
         conn = imaplib.IMAP4_SSL(mb.host, mb.port, ssl_context=ssl.create_default_context(), timeout=IMAP_TIMEOUT_S)
     else:
         conn = imaplib.IMAP4(mb.host, mb.port, timeout=IMAP_TIMEOUT_S)
@@ -118,25 +122,27 @@ def _connect(mb: Mailbox) -> imaplib.IMAP4:
 
 def _fetch_dsns(acc: Mailbox) -> list[tuple[bytes, bytes]]:
     """Return (uid, raw message) for each unseen DSN. BODY.PEEK leaves them unseen until stored."""
-    conn = _connect(acc)
-    try:
-        _, data = conn.uid("SEARCH", None, _SEARCH)
-        out = []
-        for uid in data[0].split():
-            _, msgs = conn.uid("FETCH", uid, "(BODY.PEEK[])")
-            out.append((uid, msgs[0][1]))
-        return out
-    finally:
-        conn.logout()
+    with mail_login.deadline(POLL_TOTAL_S) as watch:
+        conn = _connect(acc, watch)
+        try:
+            _, data = conn.uid("SEARCH", None, _SEARCH)
+            out = []
+            for uid in data[0].split()[:MAX_DSNS]:
+                _, msgs = conn.uid("FETCH", uid, "(BODY.PEEK[])")
+                out.append((uid, msgs[0][1]))
+            return out
+        finally:
+            conn.logout()
 
 
 def _mark_seen(acc: Mailbox, uids: list[bytes]) -> None:
-    conn = _connect(acc)
-    try:
-        for uid in uids:
-            conn.uid("STORE", uid, "+FLAGS", "(\\Seen)")
-    finally:
-        conn.logout()
+    with mail_login.deadline(POLL_TOTAL_S) as watch:
+        conn = _connect(acc, watch)
+        try:
+            for uid in uids:
+                conn.uid("STORE", uid, "+FLAGS", "(\\Seen)")
+        finally:
+            conn.logout()
 
 
 async def process_dsn(session, account_id, raw: bytes) -> str | None:
@@ -153,7 +159,12 @@ async def process_dsn(session, account_id, raw: bytes) -> str | None:
             kind=dsn.kind, diagnostic=dsn.diagnostic,
         ).on_conflict_do_nothing(index_elements=["dsn_hash"]))
     event = {"hard": "bounced", "delivered": "delivered"}.get(dsn.kind)
-    if event and dsn.message_id:
+    # Whoever runs this mailbox can put any mail in it, and every recipient knows a Message-ID.
+    # So a report counts only in the mailbox that sent the message.
+    if event and dsn.message_id and (await session.execute(select(SendDispatch.id).where(
+            SendDispatch.message_id == dsn.message_id, SendDispatch.mailbox_id != account_id))).first():
+        log.warning("%s DSN %s quotes Message-ID %s of another mailbox, not emitted", dsn.kind, dsn.status, dsn.message_id)
+    elif event and dsn.message_id:
         try:
             await emit(session, event, dsn.message_id)
         except UnknownDispatch:  # a DSN is not proof we sent it: no event for a message we never dispatched
@@ -164,8 +175,7 @@ async def process_dsn(session, account_id, raw: bytes) -> str | None:
     return dsn.kind
 
 
-async def poll_account(session, acc: Mailbox) -> int:
-    dsns = await asyncio.to_thread(_fetch_dsns, acc)
+async def poll_account(session, acc: Mailbox, dsns: list[tuple[bytes, bytes]]) -> int:
     for _, raw in dsns:
         await process_dsn(session, acc.id, raw)
     if dsns:
@@ -200,10 +210,17 @@ async def poll_all(session) -> int:
             boxes.append(_snapshot(acc))
         except Exception:  # e.g. an undecryptable password: skip that mailbox only
             log.exception("bounce poll skipped %s", acc.email)
+    turn = asyncio.Semaphore(PARALLEL)
+
+    async def look(acc):
+        async with turn:
+            return await asyncio.to_thread(_fetch_dsns, acc)
+    looks = [asyncio.create_task(look(acc)) for acc in boxes]
+    await asyncio.gather(*looks, return_exceptions=True)
     total = 0
-    for acc in boxes:
+    for acc, seen in zip(boxes, looks):
         try:
-            total += await poll_account(session, acc)
+            total += await poll_account(session, acc, seen.result())
         except ImapAuthError as e:
             await _pause_for_auth_failure(session, acc, e)
         except Exception:  # one broken mailbox must not stop the others

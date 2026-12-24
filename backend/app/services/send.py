@@ -29,6 +29,7 @@ from app.services import mail_login, tracking
 
 MIN_GAP_S = 45
 JITTER_S = 90
+SMTP_TOTAL_S = 60  # `timeout` is per step, and a server can make each step last
 CANARY_DAILY_CAP = 6  # per domain per UTC day, separate from every mailbox's campaign cap
 CANARY_DOMAIN_OK = ("active", "paused")  # never retired
 
@@ -392,19 +393,18 @@ async def submit_smtp(box: EmailAccount, msg: EmailMessage) -> None:
     except Exception as e:
         raise NotAttempted(type(e).__name__) from e
     port = box.smtp_port or 587
-    tls = {"use_tls": port == 465, "start_tls": bool(box.smtp_use_tls) and port != 465}
+    target = {"hostname": box.smtp_host, "port": port, "use_tls": port == 465,
+              "start_tls": bool(box.smtp_use_tls) and port != 465}
     if box.platform == mail_login.OWN:
-        tls = mail_login.smtp_tls(port)
         try:
-            await asyncio.to_thread(mail_login.check_public, box.smtp_host, port)
+            target = await mail_login.smtp_target(box.smtp_host, port)
         except mail_login.HostRefused as e:
             raise NotAttempted(str(e)) from e
-    await aiosmtplib.send(
-        msg,
-        hostname=box.smtp_host,
-        port=port,
-        username=box.smtp_username or box.email,
-        password=password or None,
-        timeout=20,
-        **tls,
-    )
+    async with asyncio.timeout(SMTP_TOTAL_S):  # past it the outcome is unknown, like any other timeout
+        await aiosmtplib.send(
+            msg,
+            username=box.smtp_username or box.email,
+            password=password or None,
+            timeout=20,
+            **target,
+        )

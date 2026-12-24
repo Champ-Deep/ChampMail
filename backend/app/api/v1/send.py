@@ -4,11 +4,11 @@ from __future__ import annotations
 import hmac
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 from sqlalchemy import select
@@ -133,6 +133,20 @@ def _replay(row, payload_hash: str) -> Optional[JSONResponse | dict]:
                     300, message_id=row.message_id)
     return _err(503, "dispatch_in_progress", "an earlier request with this key is still being sent",
                 30, message_id=row.message_id)
+
+
+@router.get("/send/outcome", dependencies=[Depends(require_api_key)])
+async def send_outcome(key: str = Query(min_length=1, max_length=255), session: AsyncSession = Depends(get_session)) -> dict:
+    """What became of the send with this idempotency key, for a caller that lost the answer. Sends nothing.
+
+    `none` and `failed` mean no message left. A row still `sending` after 10 minutes lost its process, so
+    nobody knows: it is `unknown`, as after a timeout.
+    """
+    row = await svc.find_dispatch(session, key)
+    if row is None:
+        return {"state": "none"}
+    stuck = row.status == "sending" and row.updated_at < datetime.utcnow() - timedelta(minutes=10)
+    return {"state": "unknown" if stuck else row.status, "message_id": row.message_id, "response": row.response}
 
 
 @router.post("/send", dependencies=[Depends(require_api_key)])

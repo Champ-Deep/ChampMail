@@ -1,4 +1,5 @@
 """Mailboxes. Response keys mirror Harbinger's MailboxStatus (email, status) plus health and accounting."""
+import re
 from datetime import datetime
 from typing import Literal, Optional
 from uuid import UUID
@@ -16,7 +17,7 @@ from app.config import get_settings
 from app.crypto import encrypt_secret
 from app.models.domain import Domain
 from app.models.email_account import EmailAccount
-from app.services import mail_login
+from app.services import domain_proof, mail_login
 
 router = APIRouter(prefix="/mailboxes", tags=["Mailboxes"], dependencies=[Depends(require_api_key)])
 
@@ -50,9 +51,11 @@ async def list_mailboxes(domain: Optional[str] = None, session: AsyncSession = D
 
 
 # One owner cannot hold a domain that millions share: its health would be everyone's.
-PUBLIC_DOMAINS = frozenset("""gmail.com googlemail.com outlook.com hotmail.com live.com msn.com yahoo.com
-ymail.com aol.com icloud.com me.com mac.com proton.me protonmail.com gmx.com gmx.net mail.com zoho.com
-yandex.com yandex.ru rediffmail.com hey.com fastmail.com""".split())
+# Sledgehammer holds the same rule for its do-not-contact list.
+PUBLIC_DOMAINS = re.compile(
+    r"(gmail|googlemail|yahoo|ymail|rocketmail|outlook|hotmail|live|msn|aol|icloud|gmx|yandex|protonmail)"
+    r"\.(com?\.)?[a-z]{2,3}|me\.com|mac\.com|mail\.com|mail\.ru|proton\.me|pm\.me|zoho\.com|rediffmail\.com"
+    r"|hey\.com|fastmail\.com|qq\.com|163\.com|web\.de")
 
 
 class MailboxCreate(BaseModel):
@@ -90,8 +93,8 @@ class MailboxCreate(BaseModel):
         return self
 
 
-def _refuse(status: int, code: str, detail: str) -> JSONResponse:
-    return JSONResponse({"detail": detail, "code": code}, status_code=status)
+def _refuse(status: int, code: str, detail: str, **extra) -> JSONResponse:
+    return JSONResponse({"detail": detail, "code": code, **extra}, status_code=status)
 
 
 async def _existing(session: AsyncSession, body: MailboxCreate, domain: str):
@@ -112,12 +115,19 @@ async def _existing(session: AsyncSession, body: MailboxCreate, domain: str):
 async def connect_mailbox(body: MailboxCreate, session: AsyncSession = Depends(get_session)):
     """Connect the owner's own SMTP and IMAP mailbox, or give a connected one a new password."""
     domain = body.email.rpartition("@")[2]
-    if domain in PUBLIC_DOMAINS:
+    if PUBLIC_DOMAINS.fullmatch(domain):
         return _refuse(422, "public_domain", "use a mailbox on your own domain, not a free mail address")
-    _, _, refusal = await _existing(session, body, domain)
+    known, _, refusal = await _existing(session, body, domain)
     if refusal:
         return refusal
-    await session.rollback()  # do not hold a connection while two mail servers answer
+    await session.rollback()  # do not hold a connection while DNS and two mail servers answer
+    if known is None and not get_settings().allow_private_mail_hosts:  # local test domains have no DNS
+        proven = await domain_proof.published(body.brand_id, domain)
+        if proven is None:
+            return _refuse(503, "dns_unavailable", "the domain's DNS did not answer, try again in a minute")
+        if not proven:
+            return _refuse(422, "domain_unproven", f"Show that {domain} is yours: add the TXT record to its DNS",
+                           record=domain_proof.record(body.brand_id, domain))
     password = body.password.get_secret_value()
     try:
         await mail_login.sign_in(smtp=(body.smtp_host, body.smtp_port), imap=(body.imap_host, body.imap_port),

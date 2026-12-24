@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 
@@ -33,3 +34,11 @@ def encrypt_secret(value: object) -> str:
 
 def decrypt_secret(token: str) -> object:
     return json.loads(_fernet().decrypt(token.encode()))
+
+def keyed_digest(purpose: str, *parts: str) -> str:
+    """A hex digest nobody can work out without the secret. `purpose` keeps its uses apart."""
+    secret = os.environ.get("EMAIL_ENCRYPTION_KEY", "")
+    if not secret.strip():
+        raise RuntimeError("EMAIL_ENCRYPTION_KEY is not set")
+    key = hashlib.sha256(f"{purpose}:{secret}".encode()).digest()
+    return hmac.new(key, json.dumps(parts).encode(), hashlib.sha256).hexdigest()

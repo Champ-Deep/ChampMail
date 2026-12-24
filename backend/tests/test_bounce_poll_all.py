@@ -95,7 +95,7 @@ def test_broken_first_mailbox_does_not_stop_the_second_and_is_paused_only_on_aut
         total = await poll(Session)
         return total, {h: await box(Session, i) for h, i in ids.items()}, await outbox(Session)
     total, boxes, rows = run(go)
-    assert FakeImap.opened[:3] == ["bad.test", "down.test", "good.test"]
+    assert set(FakeImap.opened) == {"bad.test", "down.test", "good.test"}  # read side by side
     assert total == 1 and [(r.event_type, r.message_id) for r in rows] == [("bounced", "good.test-1@champmail.test")]
     bad = boxes["bad.test"]
     assert bad.status == "paused" and bad.status_reason.startswith("imap_auth_failed: ")

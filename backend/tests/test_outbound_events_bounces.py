@@ -112,3 +112,15 @@ def test_delivery_receipt_queues_delivered_and_is_not_a_bounce():
         return await bounces(Session), await outbox(Session)
     stored, rows = run(go)
     assert stored == [] and [(r.event_type, r.message_id) for r in rows] == [("delivered", "orig-1@champmail.test")]
+
+
+def test_a_report_in_another_mailbox_changes_nothing():
+    """Every recipient knows a Message-ID, and whoever runs a mailbox can put any mail in it."""
+    async def go(Session):
+        await setup(Session, h="orig-1@champmail.test")
+        _, (evil,) = await seed(Session, brand="evil")
+        for raw in (dsn("5.1.1"), dsn("2.0.0", action="delivered")):
+            async with Session() as s:
+                await process_dsn(s, evil, raw)
+        return await outbox(Session)
+    assert run(go) == []
