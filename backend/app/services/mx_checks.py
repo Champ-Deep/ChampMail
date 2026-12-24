@@ -29,6 +29,17 @@ def platform(raw: Optional[str]) -> Optional[str]:
     return "google" if p.startswith("google") else "microsoft" if p.startswith(("microsoft", "azure", "m365", "outlook")) else None
 
 
+# Where the usual providers put a DKIM key, for a mailbox whose owner runs the domain's DNS.
+COMMON_SELECTORS = ("google", "selector1", "selector2", "default", "mail", "zoho", "zmail", "k1", "s1", "dkim")
+
+
+def platform_of_host(smtp_host: Optional[str]) -> Optional[str]:
+    """The provider behind a mailbox its owner connected, read from its SMTP host."""
+    h = (smtp_host or "").lower()
+    return ("google" if h.endswith((".gmail.com", ".google.com"))
+            else "microsoft" if h.endswith((".office365.com", ".outlook.com")) else None)
+
+
 def resolver_lookup(nameservers: Optional[list[str]] = None, timeout: float = 3.0) -> Lookup:
     """A Lookup backed by dnspython. `nameservers` pins it (the propagation check asks 1.1.1.1 and 8.8.8.8 directly)."""
     r = dns.asyncresolver.Resolver(configure=nameservers is None)

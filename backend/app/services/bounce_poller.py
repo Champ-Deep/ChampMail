@@ -10,18 +10,22 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import email
-from email import policy
+from email.policy import EmailPolicy
 import hashlib
 import imaplib
 import logging
 import re
+import ssl
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.crypto import decrypt_secret
 from app.models.bounce import Bounce
 from app.models.email_account import EmailAccount
+from app.models.send_dispatch import SendDispatch
+from app.services import mail_login
 from app.services.outbound_events import UnknownDispatch, emit
 
 log = logging.getLogger("champmail.bounces")
@@ -30,6 +34,11 @@ _STATUS = re.compile(r"([245])\.\d{1,3}\.\d{1,3}")
 # Server-side filter so non-DSN mail is never downloaded or marked read.
 _SEARCH = '(UNSEEN HEADER Content-Type "report-type=delivery-status")'
 IMAP_TIMEOUT_S = 20  # socket timeout per IMAP operation: a hung server cannot stall the whole poll
+POLL_TOTAL_S = 60  # for one whole visit: a server that drips cannot hold it open
+MAX_DSNS = 200  # per visit; the rest stays unseen for the next one
+MAX_DSN = 256_000  # bytes read of one report: what it says comes first, the returned email after it
+MAX_VISIT = 5_000_000  # bytes kept from one mailbox, whatever its server says; the rest waits as well
+PARALLEL = 8  # mailboxes held at the same time, so a slow server does not hold up the others
 IMAP_AUTH_REASON = "imap_auth_failed"
 
 
@@ -42,30 +51,47 @@ class Dsn:
     diagnostic: str | None
 
 
-def _bare(mid) -> str | None:
+class _Careful(EmailPolicy):
+    """Limits each header: the time Python's reader takes grows with the square of its length."""
+
+    def header_source_parse(self, sourcelines):
+        name, value = super().header_source_parse(sourcelines)
+        return name, value[:4000]
+
+
+def _field(part, name: str) -> str:
+    """One header as text PostgreSQL can hold. Python's reader raises on some, such as Message-ID: <>."""
+    try:
+        value = str(part.get(name) or "")
+    except Exception:
+        value = next((str(v) for k, v in part.raw_items() if k.lower() == name.lower()), "")
+    return " ".join(value.replace("\x00", "").encode("utf-8", "replace").decode().split())
+
+
+def _bare(mid: str) -> str | None:
     # services/send.py returns (and clients store) the id without angle brackets.
-    return str(mid or "").strip().strip("<>") or None
+    return mid.strip("<> ")[:998] or None
 
 
 def parse_dsn(raw: bytes) -> Dsn | None:
     """Parse an RFC 3464 DSN. Returns None for anything that is not a failed/delayed DSN."""
-    msg = email.message_from_bytes(raw, policy=policy.default)
+    msg = email.message_from_bytes(raw, policy=_Careful())
     status = recipient = diagnostic = message_id = action = None
     for part in msg.walk():
         ctype = part.get_content_type()
         if ctype == "message/delivery-status" and status is None:
             for block in part.get_payload():  # first block is per-message, the rest per-recipient
-                m = _STATUS.match(str(block.get("Status", "")).strip())
+                m = _STATUS.match(_field(block, "Status"))
                 if m:
                     status = m.group(0)
-                    recipient = str(block.get("Final-Recipient", "")).split(";")[-1].strip() or None
-                    diagnostic = str(block.get("Diagnostic-Code", "")).strip() or None
-                    action = str(block.get("Action", "")).strip().lower()
+                    recipient = _field(block, "Final-Recipient").split(";")[-1].strip()[:255] or None
+                    diagnostic = _field(block, "Diagnostic-Code") or None
+                    action = _field(block, "Action").lower()
                     break
         elif ctype == "message/rfc822" and message_id is None:
-            message_id = _bare(part.get_payload()[0].get("Message-ID"))
+            message_id = _bare(_field(part.get_payload()[0], "Message-ID"))
         elif ctype == "text/rfc822-headers" and message_id is None:
-            message_id = _bare(email.message_from_string(part.get_payload()).get("Message-ID"))
+            message_id = _bare(_field(email.message_from_string(part.get_payload(), policy=_Careful()), "Message-ID"))
     if status is None:
         return None
     if status[0] == "2":  # a receipt, never a bounce; only Action: delivered says the recipient's server took it
@@ -84,21 +110,27 @@ class Mailbox:
     username: str
     password: str
     folder: str
+    own: bool = False  # connected by its owner, so the host is checked before each connection
 
 
 def _snapshot(acc: EmailAccount) -> Mailbox:
     ssl = bool(acc.imap_use_ssl)
     return Mailbox(acc.id, acc.email, acc.imap_host, acc.imap_port or (993 if ssl else 143), ssl,
                    acc.imap_username or acc.email, decrypt_secret(acc.imap_password_encrypted),
-                   acc.imap_mailbox or "INBOX")
+                   acc.imap_mailbox or "INBOX", acc.platform == mail_login.OWN)
 
 
 class ImapAuthError(Exception):
     """The server refused this mailbox's credentials (as opposed to being unreachable or slow)."""
 
 
-def _connect(mb: Mailbox) -> imaplib.IMAP4:
-    conn = (imaplib.IMAP4_SSL if mb.ssl else imaplib.IMAP4)(mb.host, mb.port, timeout=IMAP_TIMEOUT_S)
+def _connect(mb: Mailbox, watch) -> imaplib.IMAP4:
+    if mb.own:
+        conn = mail_login.open_imap(mb.host, mb.port, watch, timeout=IMAP_TIMEOUT_S)
+    elif mb.ssl:  # imaplib checks no certificate unless it is given a context that does
+        conn = imaplib.IMAP4_SSL(mb.host, mb.port, ssl_context=ssl.create_default_context(), timeout=IMAP_TIMEOUT_S)
+    else:
+        conn = imaplib.IMAP4(mb.host, mb.port, timeout=IMAP_TIMEOUT_S)
     try:
         conn.login(mb.username, mb.password)
     except imaplib.IMAP4.error as e:  # raised only for a NO/BAD reply to LOGIN; network faults are OSError
@@ -110,25 +142,31 @@ def _connect(mb: Mailbox) -> imaplib.IMAP4:
 
 def _fetch_dsns(acc: Mailbox) -> list[tuple[bytes, bytes]]:
     """Return (uid, raw message) for each unseen DSN. BODY.PEEK leaves them unseen until stored."""
-    conn = _connect(acc)
-    try:
-        _, data = conn.uid("SEARCH", None, _SEARCH)
-        out = []
-        for uid in data[0].split():
-            _, msgs = conn.uid("FETCH", uid, "(BODY.PEEK[])")
-            out.append((uid, msgs[0][1]))
-        return out
-    finally:
-        conn.logout()
+    with mail_login.deadline(POLL_TOTAL_S) as watch:
+        conn = _connect(acc, watch)
+        try:
+            _, data = conn.uid("SEARCH", None, _SEARCH)
+            out, size = [], 0
+            for uid in data[0].split()[:MAX_DSNS]:
+                _, msgs = conn.uid("FETCH", uid, f"(BODY.PEEK[]<0.{MAX_DSN}>)")
+                raw = msgs[0][1][:MAX_DSN]  # a server can answer with more than it was asked for
+                size += len(raw)
+                out.append((uid, raw))
+                if size >= MAX_VISIT:
+                    break
+            return out
+        finally:
+            conn.logout()
 
 
 def _mark_seen(acc: Mailbox, uids: list[bytes]) -> None:
-    conn = _connect(acc)
-    try:
-        for uid in uids:
-            conn.uid("STORE", uid, "+FLAGS", "(\\Seen)")
-    finally:
-        conn.logout()
+    with mail_login.deadline(POLL_TOTAL_S) as watch:
+        conn = _connect(acc, watch)
+        try:
+            for uid in uids:
+                conn.uid("STORE", uid, "+FLAGS", "(\\Seen)")
+        finally:
+            conn.logout()
 
 
 async def process_dsn(session, account_id, raw: bytes) -> str | None:
@@ -145,7 +183,12 @@ async def process_dsn(session, account_id, raw: bytes) -> str | None:
             kind=dsn.kind, diagnostic=dsn.diagnostic,
         ).on_conflict_do_nothing(index_elements=["dsn_hash"]))
     event = {"hard": "bounced", "delivered": "delivered"}.get(dsn.kind)
-    if event and dsn.message_id:
+    # Whoever runs this mailbox can put any mail in it, and every recipient knows a Message-ID.
+    # So a report counts only in the mailbox that sent the message.
+    if event and dsn.message_id and (await session.execute(select(SendDispatch.id).where(
+            SendDispatch.message_id == dsn.message_id, SendDispatch.mailbox_id != account_id))).first():
+        log.warning("%s DSN %s quotes Message-ID %s of another mailbox, not emitted", dsn.kind, dsn.status, dsn.message_id)
+    elif event and dsn.message_id:
         try:
             await emit(session, event, dsn.message_id)
         except UnknownDispatch:  # a DSN is not proof we sent it: no event for a message we never dispatched
@@ -156,13 +199,15 @@ async def process_dsn(session, account_id, raw: bytes) -> str | None:
     return dsn.kind
 
 
-async def poll_account(session, acc: Mailbox) -> int:
-    dsns = await asyncio.to_thread(_fetch_dsns, acc)
-    for _, raw in dsns:
+async def _process_or_skip(session, acc: Mailbox, uid: bytes, raw: bytes) -> None:
+    """Anyone can send a report. An odd one is logged and marked seen, never in the way of the next."""
+    try:
         await process_dsn(session, acc.id, raw)
-    if dsns:
-        await asyncio.to_thread(_mark_seen, acc, [uid for uid, _ in dsns])
-    return len(dsns)
+    except (OperationalError, InterfaceError):  # the database is away: every report waits for the next visit
+        raise
+    except Exception as e:
+        await session.rollback()
+        log.error("bounce report %s in %s could not be read and was skipped: %s", uid, acc.email, type(e).__name__)
 
 
 async def _pause_for_auth_failure(session, acc: Mailbox, err: Exception) -> None:
@@ -192,13 +237,26 @@ async def poll_all(session) -> int:
             boxes.append(_snapshot(acc))
         except Exception:  # e.g. an undecryptable password: skip that mailbox only
             log.exception("bounce poll skipped %s", acc.email)
-    total = 0
-    for acc in boxes:
-        try:
-            total += await poll_account(session, acc)
-        except ImapAuthError as e:
-            await _pause_for_auth_failure(session, acc, e)
-        except Exception:  # one broken mailbox must not stop the others
-            log.exception("bounce poll failed for %s", acc.email)
-            await session.rollback()
-    return total
+    turn, store = asyncio.Semaphore(PARALLEL), asyncio.Lock()  # one session, so one at a time stores
+
+    async def visit(acc) -> int:
+        async with turn:  # held until its reports are stored, so few mailboxes are in memory at once
+            try:
+                dsns = await asyncio.to_thread(_fetch_dsns, acc)
+                async with store:
+                    try:
+                        for uid, raw in dsns:
+                            await _process_or_skip(session, acc, uid, raw)
+                    except Exception:
+                        await session.rollback()
+                        raise
+                if dsns:
+                    await asyncio.to_thread(_mark_seen, acc, [uid for uid, _ in dsns])
+                return len(dsns)
+            except ImapAuthError as e:
+                async with store:
+                    await _pause_for_auth_failure(session, acc, e)
+            except Exception:  # one broken mailbox must not stop the others
+                log.exception("bounce poll failed for %s", acc.email)
+            return 0
+    return sum(await asyncio.gather(*(visit(acc) for acc in boxes)))

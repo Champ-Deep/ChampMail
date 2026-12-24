@@ -5,6 +5,7 @@ plus up to 90s jitter between sends from one mailbox.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html as htmllib
 import json
@@ -24,10 +25,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crypto import decrypt_secret
 from app.models import Domain, EmailAccount, SendDispatch
-from app.services import tracking
+from app.services import mail_login, tracking
 
 MIN_GAP_S = 45
 JITTER_S = 90
+SMTP_TOTAL_S = 60  # `timeout` is per step, and a server can make each step last
 CANARY_DAILY_CAP = 6  # per domain per UTC day, separate from every mailbox's campaign cap
 CANARY_DOMAIN_OK = ("active", "paused")  # never retired
 
@@ -344,6 +346,7 @@ def build_message(
     track_opens: bool,
     track_clicks: bool,
     extra_headers: Optional[dict[str, str]] = None,
+    in_reply_to: Optional[str] = None,
 ) -> tuple[EmailMessage, str]:
     box, dom = claimed.mailbox, claimed.domain
     host = (dom.tracking_subdomain or "").strip()
@@ -360,6 +363,9 @@ def build_message(
     msg["Message-ID"] = f"<{message_id}>"
     if reply_to or box.reply_to_email:
         msg["Reply-To"] = reply_to or box.reply_to_email
+    if in_reply_to:  # a follow-up shows under the first message
+        msg["In-Reply-To"] = f"<{in_reply_to}>"
+        msg["References"] = f"<{in_reply_to}>"
     for name, value in (extra_headers or {}).items():
         msg[name] = value
     if unsubscribe_url:  # RFC 8058 one-click
@@ -387,13 +393,18 @@ async def submit_smtp(box: EmailAccount, msg: EmailMessage) -> None:
     except Exception as e:
         raise NotAttempted(type(e).__name__) from e
     port = box.smtp_port or 587
-    await aiosmtplib.send(
-        msg,
-        hostname=box.smtp_host,
-        port=port,
-        username=box.smtp_username or box.email,
-        password=password or None,
-        use_tls=port == 465,
-        start_tls=bool(box.smtp_use_tls) and port != 465,
-        timeout=20,
-    )
+    target = {"hostname": box.smtp_host, "port": port, "use_tls": port == 465,
+              "start_tls": bool(box.smtp_use_tls) and port != 465}
+    if box.platform == mail_login.OWN:
+        try:
+            target = await mail_login.smtp_target(box.smtp_host, port)
+        except mail_login.HostRefused as e:
+            raise NotAttempted(str(e)) from e
+    async with asyncio.timeout(SMTP_TOTAL_S):  # past it the outcome is unknown, like any other timeout
+        await aiosmtplib.send(
+            msg,
+            username=box.smtp_username or box.email,
+            password=password or None,
+            timeout=20,
+            **target,
+        )

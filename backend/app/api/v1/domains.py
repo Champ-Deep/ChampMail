@@ -17,7 +17,7 @@ from app.api.v1.deps import get_session, require_api_key
 from app.models.domain import Domain
 from app.models.email_account import EmailAccount
 from app.models.health import DomainHealthDaily
-from app.services import cloudflare_dns, domain_health
+from app.services import cloudflare_dns, domain_health, mail_login
 from app.services.send import CANARY_DAILY_CAP
 from app.services.inboxkit.client import InboxKitAPIError, get_client
 
@@ -212,6 +212,37 @@ async def create_domain(body: DomainCreate, session: AsyncSession = Depends(get_
             d.dns_status = "pending"  # the worker promotes it to ready once both public resolvers see the records
         await session.commit()
     return {**serialize_domain(d, []), "order_uid": d.inboxkit_order_uid, "mailbox_count": body.mailbox_count}
+
+
+class Release(BaseModel):
+    reason: str = Field(min_length=1, max_length=400)
+
+
+@router.post("/{domain_id}/release")
+async def release_domain(domain_id: str, body: Release, session: AsyncSession = Depends(get_session)) -> dict:
+    """Operator only: take a domain with its connected mailboxes from a brand, so its real owner can connect it.
+
+    The rows stay for their history, under a name no domain can have. Their logins are erased.
+    """
+    try:
+        d = await session.get(Domain, UUID(domain_id), with_for_update=True)
+    except ValueError:
+        d = None
+    if d is None:
+        raise HTTPException(404, "domain not found")
+    if d.infra_provider != mail_login.OWN:
+        raise HTTPException(409, "only a domain its brand connected itself can be released")
+    if "#" in d.domain_name:
+        raise HTTPException(409, "already released")
+    mark, reason = f"#released-{d.id.hex[:8]}", f"released: {body.reason}"
+    for m in (await session.execute(select(EmailAccount).where(EmailAccount.domain_id == d.id))).scalars():
+        m.email = m.name = f"{m.email}{mark}"
+        m.status, m.status_reason, m.is_active = "retired", reason, False
+        m.smtp_password_encrypted = m.imap_password_encrypted = None
+    d.domain_name, d.tracking_subdomain = f"{d.domain_name}{mark}", None
+    d.send_status, d.send_status_reason = "retired", reason
+    await session.commit()
+    return serialize_domain(d, (await _mailboxes_by_domain(session, [d]))[d.id])
 
 
 @router.patch("/{domain_id}")
