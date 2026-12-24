@@ -26,6 +26,28 @@ def test_healthz():
     assert TestClient(app).get("/healthz").json() == {"status": "ok"}
 
 
+@pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL"), reason="TEST_DATABASE_URL not set")
+@pytest.mark.parametrize("down", [None, "database", "redis"])
+def test_readyz_says_whether_the_database_and_redis_answer(monkeypatch, down):
+    import redis.asyncio as aioredis
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from app import main
+
+    nowhere = "127.0.0.1:1"
+    engine = create_async_engine(f"postgresql+psycopg://x:x@{nowhere}/x" if down == "database" else os.environ["TEST_DATABASE_URL"], poolclass=NullPool)
+
+    class Redis:
+        async def _get_client(self):
+            return aioredis.from_url(f"redis://{nowhere}/0" if down == "redis" else os.environ.get("REDIS_URL", "redis://redis:6379/0"))
+
+    monkeypatch.setattr(main, "async_session_maker", async_sessionmaker(engine))
+    monkeypatch.setattr(main, "redis_client", Redis())
+    answer = TestClient(main.app).get("/readyz")
+    assert (answer.status_code, answer.json()["status"]) == ((503, "unavailable") if down else (200, "ok"))
+
+
 @pytest.mark.parametrize("env", ["development", "production"])
 @pytest.mark.parametrize("key", ["", "   \t"])
 def test_blank_encryption_key_is_refused_in_every_environment(env, key):
