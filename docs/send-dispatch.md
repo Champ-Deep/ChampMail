@@ -52,6 +52,7 @@ remain terminal. This is intentionally fail-closed: equal reason strings cannot 
 `message_id` of an earlier send of that same mailbox, otherwise 409 `not_an_answer`. An answer does not wait for
 the gap between two sends and may go up to 20 a day over the mailbox's cap. It counts as a send of that day and starts
 a new gap, so campaign sends make room for it. Every hold (paused, retired, blacklisted) still stops it.
+ChampMail does not compare the recipient with that earlier message: the calling app decides who gets an answer.
 
 ## What is NOT guaranteed
 
