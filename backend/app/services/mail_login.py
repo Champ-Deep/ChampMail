@@ -18,6 +18,7 @@ from contextlib import contextmanager, suppress
 import aiosmtplib
 
 from app.config import get_settings
+from app.services.mail_oauth import Token
 
 OWN = "smtp"  # EmailAccount.platform of a mailbox its owner connected
 TIMEOUT_S = 15  # for one step; TOTAL_S is for a whole conversation
@@ -142,17 +143,40 @@ def smtp_tls(port: int) -> dict:
     return {"use_tls": port == 465, "start_tls": port != 465}
 
 
+def why_refused(said: str | bytes) -> tuple[str, str]:
+    """(code, sentence) for a refused SMTP sign-in. Microsoft says which of its two switches is off."""
+    said = said.decode("utf-8", "replace") if isinstance(said, bytes) else str(said)
+    if "SmtpClientAuthentication" in said:
+        return "smtp_switched_off", ("Microsoft does not let this mailbox send from other programs yet. An administrator "
+                                     "switches on Authenticated SMTP for it in the Microsoft 365 admin center")
+    if "basic authentication" in said.lower():
+        return "smtp_no_passwords", "Microsoft takes no passwords for this mailbox any more. Sign in with Microsoft instead"
+    return "smtp_login_failed", "The SMTP server refused this username and password"
+
+
+def imap_login(conn: imaplib.IMAP4, username: str, secret: str) -> None:
+    if not isinstance(secret, Token):
+        conn.login(username, secret)
+        return
+    # After a refusal the server first says why and waits for an empty line.
+    answers = iter([f"user={username}\x01auth=Bearer {secret}\x01\x01".encode()])
+    conn.authenticate("XOAUTH2", lambda _: next(answers, b""))
+
+
 async def _smtp(host: str, port: int, username: str, password: str) -> None:
     client = None
     try:
         client = aiosmtplib.SMTP(timeout=TIMEOUT_S, **await smtp_target(host, port))
         async with asyncio.timeout(TOTAL_S):
             await client.connect()
-            await client.login(username, password)
+            await (client.auth_xoauth2 if isinstance(password, Token) else client.login)(username, password)
     except HostRefused as e:
         raise LoginFailed("smtp_unreachable", f"The SMTP {e}") from e
     except aiosmtplib.SMTPAuthenticationError as e:
-        raise LoginFailed("smtp_login_failed", "The SMTP server refused this username and password") from e
+        code, detail = why_refused(e.message)
+        if code == "smtp_login_failed" and isinstance(password, Token):
+            detail = f"The account that signed in cannot send as {username}. Sign in with that address"
+        raise LoginFailed(code, detail) from e
     except aiosmtplib.SMTPException as e:
         raise LoginFailed("smtp_unreachable", "The SMTP server could not be reached with a secure connection") from e
     except (OSError, asyncio.TimeoutError) as e:
@@ -175,13 +199,14 @@ def _imap_login(host: str, port: int, username: str, password: str, watch) -> No
     except (OSError, imaplib.IMAP4.error) as e:
         raise LoginFailed("imap_unreachable", "The IMAP server could not be reached with a secure connection") from e
     try:
-        conn.login(username, password)
+        imap_login(conn, username, password)
         if conn.select("INBOX", readonly=True)[0] != "OK":
             raise LoginFailed("imap_login_failed", "The IMAP server has no inbox for this mailbox")
     except imaplib.IMAP4.abort as e:
         raise LoginFailed("imap_unreachable", "The IMAP server closed the connection") from e
     except (imaplib.IMAP4.error, UnicodeError) as e:
-        raise LoginFailed("imap_login_failed", "The IMAP server refused this username and password") from e
+        raise LoginFailed("imap_login_failed", f"The account that signed in cannot read {username}, or IMAP is switched off for it"
+                          if isinstance(password, Token) else "The IMAP server refused this username and password") from e
     except OSError as e:
         raise LoginFailed("imap_unreachable", "The IMAP server stopped answering") from e
     finally:
@@ -189,6 +214,7 @@ def _imap_login(host: str, port: int, username: str, password: str, watch) -> No
 
 
 async def sign_in(*, smtp: tuple[str, int], imap: tuple[str, int], username: str, password: str) -> None:
-    """Raise LoginFailed unless both servers accept the credentials. Nothing is sent or changed."""
+    """Raise LoginFailed unless both servers accept the credentials. Nothing is sent or changed.
+    `password` is a password or a mail_oauth.Token."""
     await _smtp(*smtp, username, password)
     await asyncio.to_thread(_imap, *imap, username, password)

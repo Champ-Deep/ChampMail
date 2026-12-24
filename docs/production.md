@@ -5,7 +5,7 @@ Needs a Linux server of its own with Docker, a fixed IPv4 address, a DNS A recor
 | Direction | Port | For |
 |---|---|---|
 | In | 80, 443 | The API over HTTPS. Port 80 only gets the certificate and redirects. |
-| Out | 443, 53 | Certificates, the client, Cloudflare, DNS checks |
+| Out | 443, 53 | Certificates, the client, Cloudflare, DNS checks, Microsoft and Google sign-in |
 | Out | 465, 587, 993 | The mail servers of the connected mailboxes |
 
 Caddy takes ports 80 and 443, so nothing else on the server can use them.

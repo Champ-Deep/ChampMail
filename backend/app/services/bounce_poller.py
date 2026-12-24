@@ -8,7 +8,7 @@ PATCHes them active.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import email
 from email.policy import EmailPolicy
 import hashlib
@@ -21,11 +21,10 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import InterfaceError, OperationalError
 
-from app.crypto import decrypt_secret
 from app.models.bounce import Bounce
 from app.models.email_account import EmailAccount
 from app.models.send_dispatch import SendDispatch
-from app.services import mail_login
+from app.services import mail_login, mail_oauth
 from app.services.outbound_events import UnknownDispatch, emit
 
 log = logging.getLogger("champmail.bounces")
@@ -108,15 +107,16 @@ class Mailbox:
     port: int
     ssl: bool
     username: str
-    password: str
+    login: str  # encrypted
     folder: str
     own: bool = False  # connected by its owner, so the host is checked before each connection
+    secret: str = field(default="", repr=False)  # the password or access token, for this visit
 
 
 def _snapshot(acc: EmailAccount) -> Mailbox:
     ssl = bool(acc.imap_use_ssl)
     return Mailbox(acc.id, acc.email, acc.imap_host, acc.imap_port or (993 if ssl else 143), ssl,
-                   acc.imap_username or acc.email, decrypt_secret(acc.imap_password_encrypted),
+                   acc.imap_username or acc.email, acc.imap_password_encrypted,
                    acc.imap_mailbox or "INBOX", acc.platform == mail_login.OWN)
 
 
@@ -132,8 +132,8 @@ def _connect(mb: Mailbox, watch) -> imaplib.IMAP4:
     else:
         conn = imaplib.IMAP4(mb.host, mb.port, timeout=IMAP_TIMEOUT_S)
     try:
-        conn.login(mb.username, mb.password)
-    except imaplib.IMAP4.error as e:  # raised only for a NO/BAD reply to LOGIN; network faults are OSError
+        mail_login.imap_login(conn, mb.username, mb.secret)
+    except imaplib.IMAP4.error as e:  # raised only for a NO/BAD reply to the login; network faults are OSError
         conn.shutdown()
         raise ImapAuthError(str(e)) from e
     conn.select(mb.folder)
@@ -221,6 +221,21 @@ async def _pause_for_auth_failure(session, acc: Mailbox, err: Exception) -> None
     log.error("IMAP authentication failed for %s: %s", acc.email, "sending paused" if res.rowcount else "already not active, left as is")
 
 
+async def _unlock(session, store: asyncio.Lock, acc: Mailbox) -> Mailbox:
+    """Fill in the password or access token for one visit, and keep the new refresh token if there is one."""
+    try:
+        secret, renewed = await mail_oauth.unlock(acc.login)
+    except mail_oauth.SignInEnded as e:
+        raise ImapAuthError(str(e)) from e
+    if renewed:
+        async with store:  # only over the login it came from: the owner may have connected again meanwhile
+            await session.execute(
+                update(EmailAccount).where(EmailAccount.id == acc.id, EmailAccount.imap_password_encrypted == acc.login)
+                .values(smtp_password_encrypted=renewed, imap_password_encrypted=renewed))
+            await session.commit()
+    return replace(acc, secret=secret)
+
+
 async def poll_all(session) -> int:
     accounts = (await session.execute(
         select(EmailAccount).where(
@@ -231,17 +246,13 @@ async def poll_all(session) -> int:
             ~((EmailAccount.status == "paused") & func.coalesce(EmailAccount.status_reason, "").startswith(IMAP_AUTH_REASON)),
         )
     )).scalars().all()
-    boxes = []
-    for acc in accounts:
-        try:
-            boxes.append(_snapshot(acc))
-        except Exception:  # e.g. an undecryptable password: skip that mailbox only
-            log.exception("bounce poll skipped %s", acc.email)
+    boxes = [_snapshot(acc) for acc in accounts]
     turn, store = asyncio.Semaphore(PARALLEL), asyncio.Lock()  # one session, so one at a time stores
 
     async def visit(acc) -> int:
         async with turn:  # held until its reports are stored, so few mailboxes are in memory at once
             try:
+                acc = await _unlock(session, store, acc)
                 dsns = await asyncio.to_thread(_fetch_dsns, acc)
                 async with store:
                     try:
@@ -256,7 +267,9 @@ async def poll_all(session) -> int:
             except ImapAuthError as e:
                 async with store:
                     await _pause_for_auth_failure(session, acc, e)
-            except Exception:  # one broken mailbox must not stop the others
+            except mail_oauth.TokenUnavailable as e:  # not the mailbox's fault, so it is not paused
+                log.error("bounce poll skipped %s: %s", acc.email, e)
+            except Exception:  # one broken mailbox, such as one with an unreadable login, must not stop the others
                 log.exception("bounce poll failed for %s", acc.email)
             return 0
     return sum(await asyncio.gather(*(visit(acc) for acc in boxes)))

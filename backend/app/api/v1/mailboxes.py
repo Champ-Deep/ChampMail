@@ -17,7 +17,7 @@ from app.config import get_settings
 from app.crypto import encrypt_secret
 from app.models.domain import Domain
 from app.models.email_account import EmailAccount
-from app.services import domain_proof, mail_login
+from app.services import domain_proof, mail_login, mail_oauth
 
 router = APIRouter(prefix="/mailboxes", tags=["Mailboxes"], dependencies=[Depends(require_api_key)])
 
@@ -58,16 +58,10 @@ PUBLIC_DOMAINS = re.compile(
     r"|hey\.com|fastmail\.com|qq\.com|163\.com|web\.de")
 
 
-class MailboxCreate(BaseModel):
+class OwnMailbox(BaseModel):
     """A mailbox its owner already has. It is stored only after both servers accept the login."""
     brand_id: str = Field(min_length=1, max_length=64)
     email: str = Field(max_length=254)
-    smtp_host: str = Field(max_length=253)
-    smtp_port: StrictInt = 587
-    imap_host: str = Field(max_length=253)
-    imap_port: StrictInt = 993
-    username: str = Field(min_length=1, max_length=255)
-    password: SecretStr = Field(min_length=1, max_length=500)
     cap: StrictInt = Field(default=5, ge=1, le=200)
 
     @field_validator("email")
@@ -77,6 +71,19 @@ class MailboxCreate(BaseModel):
         if not _USERNAME_RE.match(local) or not _DOMAIN_RE.match(domain):
             raise ValueError("not a valid mailbox address")
         return f"{local}@{domain}"
+
+    @property
+    def domain(self) -> str:
+        return self.email.rpartition("@")[2]
+
+
+class MailboxCreate(OwnMailbox):
+    smtp_host: str = Field(max_length=253)
+    smtp_port: StrictInt = 587
+    imap_host: str = Field(max_length=253)
+    imap_port: StrictInt = 993
+    username: str = Field(min_length=1, max_length=255)
+    password: SecretStr = Field(min_length=1, max_length=500)
 
     @field_validator("smtp_host", "imap_host")
     @classmethod
@@ -97,9 +104,9 @@ def _refuse(status: int, code: str, detail: str, **extra) -> JSONResponse:
     return JSONResponse({"detail": detail, "code": code, **extra}, status_code=status)
 
 
-async def _existing(session: AsyncSession, body: MailboxCreate, domain: str):
+async def _existing(session: AsyncSession, body: OwnMailbox):
     """(domain row, mailbox row, refusal). A domain and its mailboxes belong to one brand."""
-    d = (await session.execute(select(Domain).where(Domain.domain_name == domain))).scalar_one_or_none()
+    d = (await session.execute(select(Domain).where(Domain.domain_name == body.domain))).scalar_one_or_none()
     m = (await session.execute(
         select(EmailAccount).where(func.lower(EmailAccount.email) == body.email))).scalars().first()
     if d is not None and d.brand_id != body.brand_id:
@@ -111,13 +118,12 @@ async def _existing(session: AsyncSession, body: MailboxCreate, domain: str):
     return d, m, None
 
 
-@router.post("", status_code=201)
-async def connect_mailbox(body: MailboxCreate, session: AsyncSession = Depends(get_session)):
-    """Connect the owner's own SMTP and IMAP mailbox, or give a connected one a new password."""
-    domain = body.email.rpartition("@")[2]
+async def _may_connect(session: AsyncSession, body: OwnMailbox) -> Optional[JSONResponse]:
+    """The refusal, if this brand may not connect this address."""
+    domain = body.domain
     if PUBLIC_DOMAINS.fullmatch(domain):
         return _refuse(422, "public_domain", "use a mailbox on your own domain, not a free mail address")
-    known, _, refusal = await _existing(session, body, domain)
+    known, _, refusal = await _existing(session, body)
     if refusal:
         return refusal
     await session.rollback()  # do not hold a connection while DNS and two mail servers answer
@@ -128,20 +134,24 @@ async def connect_mailbox(body: MailboxCreate, session: AsyncSession = Depends(g
         if not proven:
             return _refuse(422, "domain_unproven", f"Show that {domain} is yours: add the TXT record to its DNS",
                            record=domain_proof.record(body.brand_id, domain))
-    password = body.password.get_secret_value()
+    return None
+
+
+async def _connect(session: AsyncSession, body: OwnMailbox, smtp: tuple[str, int], imap: tuple[str, int],
+                   username: str, password: str, login: object):
+    """Sign in to both servers with `password`, then store `login`: the password, or what gets new tokens."""
     try:
-        await mail_login.sign_in(smtp=(body.smtp_host, body.smtp_port), imap=(body.imap_host, body.imap_port),
-                                 username=body.username, password=password)
+        await mail_login.sign_in(smtp=smtp, imap=imap, username=username, password=password)
     except mail_login.LoginFailed as e:
         return _refuse(422, e.code, e.detail)
 
-    d, m, refusal = await _existing(session, body, domain)  # again: the world moved during the login
+    d, m, refusal = await _existing(session, body)  # again: the world moved during the login
     if refusal:
         return refusal
     now = datetime.utcnow()
     if d is None:
-        d = Domain(domain_name=domain, brand_id=body.brand_id, status="active", infra_provider=mail_login.OWN,
-                   tracking_subdomain=f"track.{domain}")
+        d = Domain(domain_name=body.domain, brand_id=body.brand_id, status="active", infra_provider=mail_login.OWN,
+                   tracking_subdomain=f"track.{body.domain}")
         session.add(d)
     try:
         await session.flush()
@@ -150,13 +160,11 @@ async def connect_mailbox(body: MailboxCreate, session: AsyncSession = Depends(g
                              status="active", daily_send_limit=body.cap)
             session.add(m)
         elif m.status == "paused" and (m.status_reason or "").startswith("imap_auth_failed"):
-            m.status, m.status_reason = "active", None  # paused only because the old password stopped working
-        secret = encrypt_secret(password)
-        m.smtp_host, m.smtp_port, m.smtp_username, m.smtp_password_encrypted = (
-            body.smtp_host, body.smtp_port, body.username, secret)
-        m.imap_host, m.imap_port, m.imap_username, m.imap_password_encrypted = (
-            body.imap_host, body.imap_port, body.username, secret)
-        m.imap_use_ssl = body.imap_port == 993
+            m.status, m.status_reason = "active", None  # paused only because the old login stopped working
+        secret = encrypt_secret(login)
+        m.smtp_host, m.smtp_port, m.smtp_username, m.smtp_password_encrypted = (*smtp, username, secret)
+        m.imap_host, m.imap_port, m.imap_username, m.imap_password_encrypted = (*imap, username, secret)
+        m.imap_use_ssl = imap[1] == 993
         m.smtp_verified = m.imap_verified = m.credentials_persisted = True
         m.smtp_verified_at = m.imap_verified_at = now
         await session.commit()
@@ -164,6 +172,64 @@ async def connect_mailbox(body: MailboxCreate, session: AsyncSession = Depends(g
         await session.rollback()
         return _refuse(409, "domain_taken", "this domain was added at the same moment, try again")
     return {**serialize_mailbox(m, d), "domain_id": str(d.id)}
+
+
+@router.post("", status_code=201)
+async def connect_mailbox(body: MailboxCreate, session: AsyncSession = Depends(get_session)):
+    """Connect the owner's own SMTP and IMAP mailbox, or give a connected one a new password."""
+    if refusal := await _may_connect(session, body):
+        return refusal
+    password = body.password.get_secret_value()
+    return await _connect(session, body, (body.smtp_host, body.smtp_port), (body.imap_host, body.imap_port),
+                          body.username, password, password)
+
+
+class SignInStart(OwnMailbox):
+    provider: Literal["microsoft", "google"]
+    # Where the provider sends the person back to. The provider takes only addresses registered with it.
+    redirect_uri: str = Field(max_length=500, pattern=r"^(https://|http://(localhost|127\.0\.0\.1)[:/])\S+$")
+
+
+class SignInFinish(BaseModel):
+    brand_id: str = Field(min_length=1, max_length=64)
+    ticket: str = Field(min_length=1, max_length=4000)
+    state: str = Field(min_length=1, max_length=200)
+    code: SecretStr = Field(min_length=1, max_length=4000)
+
+
+@router.get("/sign-in")
+async def sign_in_providers() -> dict:
+    """The providers whose sign-in is set up on this server."""
+    return {"providers": mail_oauth.available()}
+
+
+@router.post("/sign-in")
+async def start_sign_in(body: SignInStart, session: AsyncSession = Depends(get_session)):
+    """The address of the provider's sign-in page, and a ticket to send back with what it answers."""
+    if body.provider not in mail_oauth.available():
+        return _refuse(422, "sign_in_unavailable", "this sign-in is not set up on the mail server")
+    if refusal := await _may_connect(session, body):
+        return refusal
+    url, ticket = mail_oauth.start(body.provider, body.email, body.redirect_uri,
+                                   {"brand_id": body.brand_id, "email": body.email, "cap": body.cap})
+    return {"url": url, "ticket": ticket}
+
+
+@router.post("/sign-in/finish", status_code=201)
+async def finish_sign_in(body: SignInFinish, session: AsyncSession = Depends(get_session)):
+    """Connect the mailbox, or give a connected one a new sign-in. The ticket says which."""
+    try:
+        ticket = mail_oauth.read_ticket(body.ticket, body.state)
+        wanted = OwnMailbox(**ticket["wanted"])
+        if wanted.brand_id != body.brand_id:
+            raise mail_oauth.BadReturn("This sign-in was started for another brand.")
+        token, login = await mail_oauth.redeem(ticket, body.code.get_secret_value())
+    except mail_oauth.BadReturn as e:
+        return _refuse(422, "sign_in_expired", str(e))
+    except mail_oauth.TokenUnavailable as e:
+        return _refuse(503, "sign_in_unavailable", str(e))
+    provider = mail_oauth.PROVIDERS[ticket["provider"]]
+    return await _connect(session, wanted, provider.smtp, provider.imap, wanted.email, token, login)
 
 
 class MailboxPatch(BaseModel):
