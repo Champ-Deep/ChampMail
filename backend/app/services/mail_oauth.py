@@ -155,6 +155,15 @@ async def redeem(ticket: dict, code: str) -> tuple[Token, dict]:
     return _hold(refresh, answer), {"provider": provider, "refresh_token": refresh}
 
 
+def provider_of(stored: str | None) -> str | None:
+    """Whose sign-in an encrypted login holds. None for a password, and for one that cannot be read."""
+    try:
+        login = decrypt_secret(stored)
+    except Exception:
+        return None
+    return login.get("provider") if isinstance(login, dict) else None
+
+
 async def unlock(stored: str) -> tuple[str, str | None]:
     """(password or access token, new encrypted login to store) for an encrypted login.
 

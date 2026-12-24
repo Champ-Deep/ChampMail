@@ -186,6 +186,33 @@ def test_only_an_ended_sign_in_pauses_a_mailbox_and_a_new_one_ends_the_pause(cli
     scenario(client, check)
 
 
+def test_the_brand_can_read_its_mailbox_with_a_token_but_never_gets_a_password(client, world, monkeypatch):
+    async def check(c, Session):
+        await world.open(monkeypatch)
+        made = (await come_back(c))[1].json()
+        assert made["sign_in"] == "microsoft"
+        url = f"/api/v1/mailboxes/{made['id']}/imap-login"
+        r = await c.post(url, json={"brand_id": "b1"})
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        assert (r.json()["username"], r.json()["access_token"]) == (WANTED["email"], "access-1")
+        assert "refresh" not in r.text
+        assert (await c.post(url, json={"brand_id": "b2"})).status_code == 404
+        assert (await c.post(url, json={"brand_id": "b1"}, headers={"X-API-Key": "wrong"})).status_code == 401
+        mail_oauth._held.clear()
+        world.error = "invalid_client"
+        assert (await c.post(url, json={"brand_id": "b1"})).status_code == 503
+        world.error = "invalid_grant"
+        r = await c.post(url, json={"brand_id": "b1"})
+        assert r.status_code == 409 and r.json()["code"] == "sign_in_ended"
+        async with Session() as s:
+            await s.execute(update(EmailAccount).values(imap_password_encrypted=encrypt_secret("a-password")))
+            await s.commit()
+        r = await c.post(url, json={"brand_id": "b1"})
+        assert r.status_code == 422 and "a-password" not in r.text
+        assert (await c.get("/api/v1/mailboxes")).json()[0]["sign_in"] is None
+    scenario(client, check)
+
+
 def test_a_new_sign_in_is_not_overwritten_by_the_renewal_of_the_old_one(client, world, monkeypatch):
     async def check(c, Session):
         await world.open(monkeypatch)
