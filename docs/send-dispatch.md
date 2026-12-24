@@ -46,6 +46,13 @@ No data migration guesses the source of existing mailbox holds. Holds copied by 
 closed after domain resume and require explicit mailbox PATCH after operator review. Retired rows
 remain terminal. This is intentionally fail-closed: equal reason strings cannot recover provenance.
 
+## Answers
+
+`answer: true` is for a person who writes back to someone who replied. It needs `mailbox_id` and `in_reply_to`, the
+`message_id` of an earlier send of that same mailbox, otherwise 409 `not_an_answer`. An answer does not wait for
+the gap between two sends and may go up to 20 a day over the mailbox's cap. It counts as a send of that day and starts
+a new gap, so campaign sends make room for it. Every hold (paused, retired, blacklisted) still stops it.
+
 ## What is NOT guaranteed
 
 SMTP has no transaction. If the server accepts the message and the acknowledgement is lost, ChampMail

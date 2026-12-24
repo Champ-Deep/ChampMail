@@ -61,6 +61,8 @@ class SendRequest(BaseModel):
     idempotency_key: Optional[str] = None  # same key as the Idempotency-Key header when both are sent
     # canary: seed-only recovery send, allowed through a policy pause. Only CANARY_HEADER of `headers` is ever forwarded.
     canary: bool = False
+    # answer: a person writes back to someone who replied. It goes out at once, also over the daily cap, see `ANSWERS_OVER_CAP`.
+    answer: bool = False
     headers: Optional[dict[str, str]] = None
 
     def logical(self) -> dict:
@@ -68,6 +70,8 @@ class SendRequest(BaseModel):
         body = self.model_dump(mode="json", exclude={"idempotency_key"})
         if self.in_reply_to is None:  # added later: a key used before that still matches its own retry
             del body["in_reply_to"]
+        if not self.answer:
+            del body["answer"]
         return body
 
     @field_validator("to", "subject", "from_name", "from_address", "reply_to", "unsubscribe_url")
@@ -159,6 +163,8 @@ async def send(
         raise HTTPException(422, "html_body or text_body is required")
     key = _resolve_key(idempotency_key_header, req.idempotency_key)
     to, extra_headers = req.to, None
+    if req.answer and (req.canary or not req.mailbox_id or not req.in_reply_to):
+        raise HTTPException(422, "an answer needs mailbox_id and in_reply_to, and is never a canary")
     if req.canary:  # security gate: a canary reaches a registered seed or nobody
         to = req.to.strip().lower()
         if (await session.execute(select(Seed.id).where(Seed.address == to))).first() is None:
@@ -188,6 +194,7 @@ async def send(
             payload_hash=payload_hash,
             retry_dispatch_id=retry_id,
             canary=req.canary,
+            answers=req.in_reply_to if req.answer else None,
         )
     except svc.DuplicateKey:  # a concurrent request with this key won
         row = await svc.find_dispatch(session, key) if key else None
