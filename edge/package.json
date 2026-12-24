@@ -12,13 +12,14 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "hono": "^4.13.13"
+    "hono": "^4.13.28"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "1.4.7",
-    "@cloudflare/workers-types": "^5.20261023.1",
+    "@cloudflare/vitest-plugin": "1.13.2",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "typescript": "~5.9.3",
-    "vitest": "^4.1.0",
-    "wrangler": "4.152.0"
+    "vite": "^8.4.6",
+    "vitest": "^4.1.12",
+    "wrangler": "4.177.0"
   }
 }
