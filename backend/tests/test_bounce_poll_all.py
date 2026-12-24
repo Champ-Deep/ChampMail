@@ -25,7 +25,7 @@ class FakeImap:
     opened: list = []
     timeouts: list = []
 
-    def __init__(self, host, port, timeout=None):
+    def __init__(self, host, port, ssl_context=None, timeout=None):
         self.host = host
         FakeImap.opened.append(host)
         FakeImap.timeouts.append(timeout)

@@ -1,16 +1,22 @@
 """Mailboxes. Response keys mirror Harbinger's MailboxStatus (email, status) plus health and accounting."""
+from datetime import datetime
 from typing import Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, StrictInt, model_validator
-from sqlalchemy import select
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, SecretStr, StrictInt, field_validator, model_validator
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import get_session, require_api_key
-from app.api.v1.domains import StatusPatch, _today
+from app.api.v1.domains import _DOMAIN_RE, _USERNAME_RE, StatusPatch, _today
+from app.config import get_settings
+from app.crypto import encrypt_secret
 from app.models.domain import Domain
 from app.models.email_account import EmailAccount
+from app.services import mail_login
 
 router = APIRouter(prefix="/mailboxes", tags=["Mailboxes"], dependencies=[Depends(require_api_key)])
 
@@ -41,6 +47,113 @@ async def list_mailboxes(domain: Optional[str] = None, session: AsyncSession = D
     if domain:
         q = q.where(Domain.domain_name == domain.strip().lower())
     return [serialize_mailbox(m, d) for m, d in (await session.execute(q)).all()]
+
+
+# One owner cannot hold a domain that millions share: its health would be everyone's.
+PUBLIC_DOMAINS = frozenset("""gmail.com googlemail.com outlook.com hotmail.com live.com msn.com yahoo.com
+ymail.com aol.com icloud.com me.com mac.com proton.me protonmail.com gmx.com gmx.net mail.com zoho.com
+yandex.com yandex.ru rediffmail.com hey.com fastmail.com""".split())
+
+
+class MailboxCreate(BaseModel):
+    """A mailbox its owner already has. It is stored only after both servers accept the login."""
+    brand_id: str = Field(min_length=1, max_length=64)
+    email: str = Field(max_length=254)
+    smtp_host: str = Field(max_length=253)
+    smtp_port: StrictInt = 587
+    imap_host: str = Field(max_length=253)
+    imap_port: StrictInt = 993
+    username: str = Field(min_length=1, max_length=255)
+    password: SecretStr = Field(min_length=1, max_length=500)
+    cap: StrictInt = Field(default=5, ge=1, le=200)
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, v: str) -> str:
+        local, _, domain = v.strip().lower().rpartition("@")
+        if not _USERNAME_RE.match(local) or not _DOMAIN_RE.match(domain):
+            raise ValueError("not a valid mailbox address")
+        return f"{local}@{domain}"
+
+    @field_validator("smtp_host", "imap_host")
+    @classmethod
+    def _host(cls, v: str) -> str:
+        v = v.strip().lower()
+        if not _DOMAIN_RE.match(v) and not get_settings().allow_private_mail_hosts:
+            raise ValueError("not a valid host name")
+        return v
+
+    @model_validator(mode="after")
+    def _ports(self):
+        if not get_settings().allow_private_mail_hosts and (self.smtp_port not in (465, 587) or self.imap_port != 993):
+            raise ValueError("use SMTP port 465 or 587 and IMAP port 993")
+        return self
+
+
+def _refuse(status: int, code: str, detail: str) -> JSONResponse:
+    return JSONResponse({"detail": detail, "code": code}, status_code=status)
+
+
+async def _existing(session: AsyncSession, body: MailboxCreate, domain: str):
+    """(domain row, mailbox row, refusal). A domain and its mailboxes belong to one brand."""
+    d = (await session.execute(select(Domain).where(Domain.domain_name == domain))).scalar_one_or_none()
+    m = (await session.execute(
+        select(EmailAccount).where(func.lower(EmailAccount.email) == body.email))).scalars().first()
+    if d is not None and d.brand_id != body.brand_id:
+        return d, m, _refuse(409, "domain_taken", "another brand already sends from this domain")
+    if d is not None and d.send_status == "retired":
+        return d, m, _refuse(409, "domain_retired", "this domain was retired and cannot send again")
+    if m is not None and (m.platform != mail_login.OWN or m.status == "retired"):
+        return d, m, _refuse(409, "mailbox_exists", "this mailbox is already here")
+    return d, m, None
+
+
+@router.post("", status_code=201)
+async def connect_mailbox(body: MailboxCreate, session: AsyncSession = Depends(get_session)):
+    """Connect the owner's own SMTP and IMAP mailbox, or give a connected one a new password."""
+    domain = body.email.rpartition("@")[2]
+    if domain in PUBLIC_DOMAINS:
+        return _refuse(422, "public_domain", "use a mailbox on your own domain, not a free mail address")
+    _, _, refusal = await _existing(session, body, domain)
+    if refusal:
+        return refusal
+    await session.rollback()  # do not hold a connection while two mail servers answer
+    password = body.password.get_secret_value()
+    try:
+        await mail_login.sign_in(smtp=(body.smtp_host, body.smtp_port), imap=(body.imap_host, body.imap_port),
+                                 username=body.username, password=password)
+    except mail_login.LoginFailed as e:
+        return _refuse(422, e.code, e.detail)
+
+    d, m, refusal = await _existing(session, body, domain)  # again: the world moved during the login
+    if refusal:
+        return refusal
+    now = datetime.utcnow()
+    if d is None:
+        d = Domain(domain_name=domain, brand_id=body.brand_id, status="active", infra_provider=mail_login.OWN,
+                   tracking_subdomain=f"track.{domain}")
+        session.add(d)
+    try:
+        await session.flush()
+        if m is None:
+            m = EmailAccount(name=body.email, email=body.email, platform=mail_login.OWN, domain_id=d.id,
+                             status="active", daily_send_limit=body.cap)
+            session.add(m)
+        elif m.status == "paused" and (m.status_reason or "").startswith("imap_auth_failed"):
+            m.status, m.status_reason = "active", None  # paused only because the old password stopped working
+        secret = encrypt_secret(password)
+        m.smtp_host, m.smtp_port, m.smtp_username, m.smtp_password_encrypted = (
+            body.smtp_host, body.smtp_port, body.username, secret)
+        m.imap_host, m.imap_port, m.imap_username, m.imap_password_encrypted = (
+            body.imap_host, body.imap_port, body.username, secret)
+        m.imap_use_ssl = body.imap_port == 993
+        m.smtp_verified = m.imap_verified = m.credentials_persisted = True
+        m.smtp_verified_at = m.imap_verified_at = now
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        return _refuse(409, "domain_taken", "this domain was added at the same moment, try again")
+    return {**serialize_mailbox(m, d), "domain_id": str(d.id)}
 
 
 class MailboxPatch(BaseModel):

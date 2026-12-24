@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_use_tls: bool = False
 
+    # Local test stacks only: lets POST /mailboxes use mail servers on a private network, without TLS.
+    allow_private_mail_hosts: bool = False
+
     inboxkit_api_key: str = ""
     inboxkit_base_url: str = ""
     inboxkit_webhook_secret: str = ""
@@ -69,6 +72,8 @@ class Settings(BaseSettings):
             ]
             if missing:
                 raise ValueError(f"unset in production: {', '.join(n.upper() for n in missing)}")
+            if self.allow_private_mail_hosts:
+                raise ValueError("not allowed in production: ALLOW_PRIVATE_MAIL_HOSTS")
         return self
 
 

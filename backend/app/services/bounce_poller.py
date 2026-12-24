@@ -15,6 +15,7 @@ import hashlib
 import imaplib
 import logging
 import re
+import ssl
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -22,6 +23,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.crypto import decrypt_secret
 from app.models.bounce import Bounce
 from app.models.email_account import EmailAccount
+from app.services import mail_login
 from app.services.outbound_events import UnknownDispatch, emit
 
 log = logging.getLogger("champmail.bounces")
@@ -84,13 +86,14 @@ class Mailbox:
     username: str
     password: str
     folder: str
+    own: bool = False  # connected by its owner, so the host is checked before each connection
 
 
 def _snapshot(acc: EmailAccount) -> Mailbox:
     ssl = bool(acc.imap_use_ssl)
     return Mailbox(acc.id, acc.email, acc.imap_host, acc.imap_port or (993 if ssl else 143), ssl,
                    acc.imap_username or acc.email, decrypt_secret(acc.imap_password_encrypted),
-                   acc.imap_mailbox or "INBOX")
+                   acc.imap_mailbox or "INBOX", acc.platform == mail_login.OWN)
 
 
 class ImapAuthError(Exception):
@@ -98,7 +101,12 @@ class ImapAuthError(Exception):
 
 
 def _connect(mb: Mailbox) -> imaplib.IMAP4:
-    conn = (imaplib.IMAP4_SSL if mb.ssl else imaplib.IMAP4)(mb.host, mb.port, timeout=IMAP_TIMEOUT_S)
+    if mb.own:
+        mail_login.check_public(mb.host, mb.port)
+    if mb.ssl:  # imaplib checks no certificate unless it is given a context that does
+        conn = imaplib.IMAP4_SSL(mb.host, mb.port, ssl_context=ssl.create_default_context(), timeout=IMAP_TIMEOUT_S)
+    else:
+        conn = imaplib.IMAP4(mb.host, mb.port, timeout=IMAP_TIMEOUT_S)
     try:
         conn.login(mb.username, mb.password)
     except imaplib.IMAP4.error as e:  # raised only for a NO/BAD reply to LOGIN; network faults are OSError

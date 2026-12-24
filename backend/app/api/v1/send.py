@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
@@ -20,6 +21,7 @@ from app.models import Seed
 from app.services import send as svc
 
 router = APIRouter()
+_MESSAGE_ID = re.compile(r"[^\s<>@]{1,200}@[A-Za-z0-9.-]{1,100}")
 CANARY_HEADER = "X-Sledgehammer-Canary"
 log = logging.getLogger(__name__)
 
@@ -53,12 +55,20 @@ class SendRequest(BaseModel):
     brand_id: Optional[str] = None
     domain_id: Optional[UUID] = None
     unsubscribe_url: Optional[str] = None
+    in_reply_to: Optional[str] = None  # message_id of an earlier send, so mail apps thread this one under it
     track_opens: bool = True
     track_clicks: bool = True
     idempotency_key: Optional[str] = None  # same key as the Idempotency-Key header when both are sent
     # canary: seed-only recovery send, allowed through a policy pause. Only CANARY_HEADER of `headers` is ever forwarded.
     canary: bool = False
     headers: Optional[dict[str, str]] = None
+
+    def logical(self) -> dict:
+        """The request without its key, for conflict detection."""
+        body = self.model_dump(mode="json", exclude={"idempotency_key"})
+        if self.in_reply_to is None:  # added later: a key used before that still matches its own retry
+            del body["in_reply_to"]
+        return body
 
     @field_validator("to", "subject", "from_name", "from_address", "reply_to", "unsubscribe_url")
     @classmethod
@@ -79,6 +89,13 @@ class SendRequest(BaseModel):
     def to_is_address(cls, v):
         if "@" not in v or "," in v:
             raise ValueError("to must be one email address")
+        return v
+
+    @field_validator("in_reply_to")
+    @classmethod
+    def is_message_id(cls, v):
+        if v is not None and not _MESSAGE_ID.fullmatch(v):
+            raise ValueError("in_reply_to must be a message id without angle brackets")
         return v
 
     @field_validator("unsubscribe_url")
@@ -139,7 +156,7 @@ async def send(
     except Exception:
         log.exception("redis unreachable, send refused")
         return _err(503, "redis_unavailable", "sending is paused: Redis is unreachable", 30)
-    payload_hash = svc.payload_fingerprint(req.model_dump(mode="json", exclude={"idempotency_key"}))
+    payload_hash = svc.payload_fingerprint(req.logical())
 
     retry_id = None
     if key and (row := await svc.find_dispatch(session, key)):
@@ -182,6 +199,7 @@ async def send(
             track_opens=req.track_opens,
             track_clicks=req.track_clicks,
             extra_headers=extra_headers,
+            in_reply_to=req.in_reply_to,
         )
     except Exception as e:  # nothing was submitted: give the slot back and mark the row retryable
         await svc.finish_dispatch(session, claimed.dispatch_id, "failed", **release)

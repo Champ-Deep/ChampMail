@@ -223,7 +223,7 @@ def test_claim_without_outcome_survives_restart_as_in_progress(monkeypatch):
     async def go(Session):
         await seed(Session)
         install(Session, monkeypatch, smtp)
-        h = svc.payload_fingerprint(send_api.SendRequest(**BODY).model_dump(mode="json", exclude={"idempotency_key"}))
+        h = svc.payload_fingerprint(send_api.SendRequest(**BODY).logical())
         async with Session() as s:
             await svc.claim_mailbox(s, brand_id="b1", idempotency_key="k-crash", payload_hash=h)
         await unthrottle(Session)

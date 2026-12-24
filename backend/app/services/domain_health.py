@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 
 from app.config import get_settings
 from app.models import Bounce, DmarcReport, DnsblZone, Domain, DomainHealthDaily, EmailAccount, OutboundEvent, SendDispatch
+from app.services import mail_login
 from app.services import mx_checks as mx
 
 log = logging.getLogger("champmail.health")
@@ -76,12 +77,16 @@ async def _dmarc_yesterday(session, domain_id, day: date) -> tuple[int, int]:
 
 async def check_domain(session, d: Domain, lookup: mx.Lookup, zones: list, postmaster, day: date) -> None:
     """Query DNS, DNSBLs, the DMARC ledger and Postmaster for one domain and upsert its row. Caller commits."""
-    platforms = {p for (raw,) in (await session.execute(
-        select(EmailAccount.platform).where(EmailAccount.domain_id == d.id).distinct())).all() if (p := mx.platform(raw))}
+    boxes = (await session.execute(
+        select(EmailAccount.platform, EmailAccount.smtp_host).where(EmailAccount.domain_id == d.id).distinct())).all()
+    platforms = {p for raw, host in boxes
+                 if (p := mx.platform_of_host(host) if raw == mail_login.OWN else mx.platform(raw))}
     ips = list(await lookup(d.domain_name, "A") or []) + ([d.sending_ip] if d.sending_ip else [])
 
     spf = await mx.spf_ok(d.domain_name, platforms, lookup)
     selectors = [x.strip() for x in [d.dkim_selector or "", *get_settings().dkim_selectors.split(",")] if x.strip()]
+    if any(raw == mail_login.OWN for raw, _ in boxes):
+        selectors += mx.COMMON_SELECTORS
     dkim = await mx.dkim_ok(d.domain_name, platforms, selectors, lookup)
     policy = await mx.dmarc_policy(d.domain_name, lookup)
     sts = await mx.mta_sts_ok(d.domain_name, lookup)
