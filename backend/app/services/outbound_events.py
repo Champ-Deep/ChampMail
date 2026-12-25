@@ -27,7 +27,7 @@ from app.models.send_dispatch import SendDispatch
 
 log = logging.getLogger("champmail.events")
 
-MAX_ATTEMPTS = 20  # with the 1h cap below: about a day of receiver downtime before an event goes dead
+MAX_ATTEMPTS = 20  # with the 1h cap below: about half a day of receiver downtime before an event goes dead
 BASE_DELAY_S = 10.0
 MAX_DELAY_S = 3600.0
 LEASE_S = 120.0  # longer than the worker's HTTP timeout (10s)

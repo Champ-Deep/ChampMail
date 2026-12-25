@@ -185,9 +185,15 @@ async def create_domain(body: DomainCreate, session: AsyncSession = Depends(get_
     except InboxKitAPIError as e:
         await session.rollback()
         logger.error("inboxkit order for %s failed: %s", body.domain, e)
+        if e.status == 0 or e.status >= 500:
+            raise HTTPException(502, "InboxKit did not confirm the order. It may have been placed: look in InboxKit before ordering again")
         raise HTTPException(502, f"InboxKit order failed: HTTP {e.status}")
     row = _first(order)
     d.inboxkit_order_uid = row.get("uid") or row.get("id") or row.get("order_id")
+    if not d.inboxkit_order_uid and row.get("message"):  # a refused domain comes back with 201 and a reason
+        await session.rollback()
+        logger.error("inboxkit refused the order for %s: %s", body.domain, row["message"])
+        raise HTTPException(502, f"InboxKit refused the order: {row['message']}")
     domains = row.get("domains") or []
     if domains and isinstance(domains[0], dict):  # else the domain webhook adopts the row by name
         d.inboxkit_domain_uid = domains[0].get("uid")

@@ -62,7 +62,7 @@ States: `pending` (due at `next_attempt_at`), `leased` (a worker holds it until 
   reclaims it. The claim counted as an attempt, so a poison event ends dead instead of looping.
 - Failure: back to `pending` with `next_attempt_at = now + min(10 s * 2^(attempts-1), 1 h)`, persisted. The drain
   stops at the first transient failure and tries again next tick.
-- `dead`: 400 or 422 from the receiver (payload rejected), or 20 attempts (about a day of downtime). Any other
+- `dead`: 400 or 422 from the receiver (payload rejected), or 20 attempts (about half a day of downtime). Any other
   status, including 401, 404 and 429, is retried (a wrong secret or URL is fixable; do not destroy events).
 - `CHAMPMAIL_CLIENT_URL` unset: events stay `pending`.
 - Redis is no longer involved in events.

@@ -89,7 +89,8 @@ def test_order_then_webhook_imports_two_mailboxes_and_gets_match_harbinger_types
         assert r.status_code == 201, r.text
         sent = json.loads(order.calls.last.request.content)["domains"][0]
         assert sent["name"] == "acme-mail.com"
-        assert [m["username"] for m in sent["mailboxes"]] == ["alex", "sam"]
+        assert sent["mailboxes"] == [  # the names and capitals of InboxKit's Place Order page
+            {"first_name": "Mira", "last_name": "Lang", "email": f"{u}@acme-mail.com", "platform": "GOOGLE"} for u in ("alex", "sam")]
         assert sent["contact_details"] == {  # InboxKit refuses an order with other names for these
             "first_name": "Mira", "last_name": "Lang", "email": "mira@example.com", "phone": "+44.2079460000",
             "address_line1": "1 Test Street", "city": "London", "state": "London", "postal_code": "N1 1AA", "country": "GB"}
@@ -123,6 +124,20 @@ def test_no_domain_is_ordered_in_a_made_up_name(api, monkeypatch):
         r = order_domain(api)
     assert r.status_code == 503 and "INBOXKIT_CONTACT_PHONE, INBOXKIT_CONTACT_CITY" in r.text
     assert not order.called and api.get("/api/v1/domains").json() == []
+
+
+@pytest.mark.parametrize("answer, says", [
+    ({"side_effect": httpx.ReadTimeout("slow")}, "may have been placed"),
+    ({"return_value": httpx.Response(503)}, "may have been placed"),
+    ({"return_value": httpx.Response(201, json=[{"domain": "acme-mail.com", "message": "domain is taken"}])}, "domain is taken"),
+])
+def test_an_unconfirmed_or_refused_order_is_sent_once_and_never_stored(api, answer, says):
+    with respx.mock(assert_all_called=False) as mock:
+        mock_inboxkit(mock)
+        order = mock.post(f"{IK}/orders").mock(**answer)
+        r = order_domain(api)
+    assert r.status_code == 502 and says in r.text
+    assert order.call_count == 1 and api.get("/api/v1/domains").json() == []
 
 
 def test_status_patches_keep_independent_holds_and_project_domain_status(api):

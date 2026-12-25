@@ -11,7 +11,7 @@ It has an HTTP API and no screens of its own. Your application decides who gets 
 - **Reads bounces and delivery reports** in the mailbox that sent the email.
 - **Checks domains every day**: SPF, DKIM, DMARC, blocklists, bounce rate, DMARC reports and, if set up, Google Postmaster Tools.
 - **Tracks opens, clicks and opt-outs**, with an optional Cloudflare Worker on the sending domain (`edge/`).
-- **Tells your application** about each event. It keeps trying for about a day, and stops at once if the application answers that the event itself is wrong.
+- **Tells your application** about each event. It keeps trying for about half a day, and stops at once if the application answers that the event itself is wrong.
 
 ## Run it on your machine
 

@@ -106,8 +106,11 @@ class InboxKitClient:
     async def _request(self, method: str, path: str, *,
                        json: Optional[dict] = None,
                        params: Optional[dict] = None,
-                       retries: int = 3) -> Any:
+                       retries: int = 3, paid: bool = False) -> Any:
         """Issue a request with exponential backoff on 429/5xx.
+
+        A paid request is repeated only after a 429, which InboxKit never took on. After a
+        timeout or a 5xx it may have gone through, and sending it again could pay twice.
 
         Honours X-RateLimit-Remaining when present; on a 429 we sleep for the
         shorter of the Retry-After header or 2^n seconds (cap 60s).
@@ -118,13 +121,15 @@ class InboxKitClient:
             try:
                 resp = await client.request(method, path, json=json, params=params)
             except httpx.HTTPError as e:
+                if paid:
+                    raise InboxKitAPIError(0, f"no answer ({type(e).__name__}), it may have gone through") from e
                 last_exc = e
                 logger.warning("inboxkit %s %s network error (try %d/%d): %s",
                                method, path, attempt + 1, retries, e)
                 await asyncio.sleep(min(2 ** attempt, 60))
                 continue
 
-            if resp.status_code == 429 or resp.status_code >= 500:
+            if resp.status_code == 429 or (resp.status_code >= 500 and not paid):
                 retry_after = float(resp.headers.get("Retry-After", "2") or "2")
                 wait = min(retry_after, 2 ** attempt, 60)
                 logger.warning("inboxkit %s %s -> HTTP %s (try %d/%d), sleeping %.1fs",
@@ -189,7 +194,7 @@ class InboxKitClient:
         }
         if contact_details:
             body["contact_details"] = contact_details
-        return await self._request("POST", _DOMAINS_REGISTER, json=body)
+        return await self._request("POST", _DOMAINS_REGISTER, json=body, paid=True)
 
     async def create_order(self, domain_name: str, usernames: list[str],
                            contact_details: dict, redirect_url: str,
@@ -197,7 +202,8 @@ class InboxKitClient:
                            registration_years: int = 1) -> Any:
         """One combined domain + mailboxes order.
 
-        Mailboxes arrive later via the mailbox.status_changed webhook.
+        Field names as on https://docs.inboxkit.com/place-order-20826769e0 (not the ones of
+        /mailboxes/buy). Mailboxes arrive later via the mailbox.status_changed webhook.
         """
         body = {"domains": [{
             "name": domain_name,
@@ -207,12 +213,11 @@ class InboxKitClient:
             "mailboxes": [{
                 "first_name": contact_details["first_name"],
                 "last_name": contact_details["last_name"],
-                "username": u.lower(),
-                "domain_name": domain_name,
-                "platform": platform,
+                "email": f"{u.lower()}@{domain_name}",
+                "platform": platform.upper(),
             } for u in usernames],
         }]}
-        return await self._request("POST", _ORDERS, json=body)
+        return await self._request("POST", _ORDERS, json=body, paid=True)
 
     # ------------------------------------------------------------------ mailboxes
 
@@ -230,7 +235,7 @@ class InboxKitClient:
             }],
             "use_wallet_balance": use_wallet_balance,
         }
-        return await self._request("POST", _MAILBOXES_BUY, json=body)
+        return await self._request("POST", _MAILBOXES_BUY, json=body, paid=True)
 
     async def mailbox_status(self, uids: Optional[list[str]] = None,
                              domain_uids: Optional[list[str]] = None,
