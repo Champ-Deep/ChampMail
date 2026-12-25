@@ -52,7 +52,7 @@ async def list_mailboxes(domain: Optional[str] = None, session: AsyncSession = D
 
 
 # One owner cannot hold a domain that millions share: its health would be everyone's.
-# Sledgehammer holds the same rule for its do-not-contact list.
+# The client holds the same rule for its do-not-contact list.
 PUBLIC_DOMAINS = re.compile(
     r"(gmail|googlemail|yahoo|ymail|rocketmail|outlook|hotmail|live|msn|aol|icloud|gmx|yandex|protonmail)"
     r"\.(com?\.)?[a-z]{2,3}|me\.com|mac\.com|mail\.com|mail\.ru|proton\.me|pm\.me|zoho\.com|rediffmail\.com"

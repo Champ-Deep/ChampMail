@@ -44,8 +44,8 @@ def test_same_key_and_concurrent_requests_deliver_exactly_one_message(monkeypatc
 
         async def post(body):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=30) as c:
-                return await c.post("/api/v1/send", json=body, headers={"Idempotency-Key": "sledgehammer:live:1"})
-        keyed = {**BODY, "idempotency_key": "sledgehammer:live:1"}
+                return await c.post("/api/v1/send", json=body, headers={"Idempotency-Key": "client:live:1"})
+        keyed = {**BODY, "idempotency_key": "client:live:1"}
         try:
             burst = await asyncio.gather(*[post(keyed) for _ in range(8)])
             after_burst = total()

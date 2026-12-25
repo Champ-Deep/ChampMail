@@ -22,7 +22,7 @@ from app.services import send as svc
 
 router = APIRouter()
 _MESSAGE_ID = re.compile(r"[^\s<>@]{1,200}@[A-Za-z0-9.-]{1,100}")
-CANARY_HEADER = "X-Sledgehammer-Canary"
+CANARY_HEADER = "X-ChampMail-Canary"
 log = logging.getLogger(__name__)
 
 

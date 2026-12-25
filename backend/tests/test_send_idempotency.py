@@ -88,14 +88,14 @@ def test_same_key_same_payload_returns_identical_response_without_second_send(mo
     async def go(Session):
         dom, ids = await seed(Session, n=2)
         install(Session, monkeypatch, smtp)
-        a = await post(*key("sledgehammer:e1:1", header=header, field=field))
-        b = await post(*key("sledgehammer:e1:1", header=header, field=field))
+        a = await post(*key("client:e1:1", header=header, field=field))
+        b = await post(*key("client:e1:1", header=header, field=field))
         return dom, ids, a, b, await state(Session)
     dom, ids, a, b, (rows, sent_today) = run(go)
     assert a.status_code == b.status_code == 200 and a.json() == b.json()
     assert len(smtp.sent) == 1 and sent_today == 1  # no second SMTP, no second cap slot
     (row,) = rows
-    assert row.status == "sent" and row.idempotency_key == "sledgehammer:e1:1"
+    assert row.status == "sent" and row.idempotency_key == "client:e1:1"
     assert row.message_id == a.json()["message_id"] and f"<{row.message_id}>" == smtp.sent[0]
     assert row.domain_id == dom and row.mailbox_id in ids and row.response == a.json()
     assert row.payload_hash and "pw" not in str(row.response)

@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(not (os.environ.get("TEST_DATABASE_URL") and SMT
                                 reason="needs TEST_DATABASE_URL, TEST_MAILPIT_SMTP and TEST_MAILPIT_API")
 SEED = "seed1@gmail.com"
 CANARY = {**HARBINGER, "to": SEED, "brand_id": "b1", "canary": True, "subject": "canary",
-          "headers": {"X-Sledgehammer-Canary": "run-42"}}
+          "headers": {"X-ChampMail-Canary": "run-42"}}
 
 
 async def world(Session, c, *, n=1, register=(SEED,), box_kw=None, dom_kw=None, limit=30):
@@ -59,7 +59,7 @@ def test_paused_domain_refuses_normal_send_but_takes_a_canary_to_a_seed(client):
             assert r.json()["status"] == "sent" and r.json()["domain_id"] == str(dom)
             assert total() == before + 1
             hdrs = httpx.get(f"{API}/api/v1/message/latest/headers").json()
-            assert hdrs["X-Sledgehammer-Canary"] == ["run-42"]
+            assert hdrs["X-ChampMail-Canary"] == ["run-42"]
 
             d, b, rows = await state(Session, dom, mb)
             assert [(x.canary, x.status) for x in rows] == [(True, "sent")]
@@ -197,15 +197,15 @@ def test_only_the_canary_header_is_forwarded_and_it_cannot_inject(client):
         async def scenario(c):
             dom, _ = await world(Session, c)
             await hold(c, dom)
-            r = await c.post("/api/v1/send", json={**CANARY, "headers": {"X-Sledgehammer-Canary": "r1", "Bcc": "evil@corp.com",
+            r = await c.post("/api/v1/send", json={**CANARY, "headers": {"X-ChampMail-Canary": "r1", "Bcc": "evil@corp.com",
                                                                           "x-other": "nope"}})
             assert r.status_code == 200, r.text
             hdrs = httpx.get(f"{API}/api/v1/message/latest/headers").json()
-            assert hdrs["X-Sledgehammer-Canary"] == ["r1"]
+            assert hdrs["X-ChampMail-Canary"] == ["r1"]
             assert not {"Bcc", "X-Other"} & set(hdrs)
             msg = httpx.get(f"{API}/api/v1/message/latest").json()
             assert [t["Address"] for t in msg["To"]] == [SEED] and msg["Bcc"] == []
-            r = await c.post("/api/v1/send", json={**CANARY, "headers": {"X-Sledgehammer-Canary": "r1\r\nBcc: evil@corp.com"}})
+            r = await c.post("/api/v1/send", json={**CANARY, "headers": {"X-ChampMail-Canary": "r1\r\nBcc: evil@corp.com"}})
             assert r.status_code == 422
         await client(Session, scenario)
     run(go)

@@ -9,7 +9,7 @@ record and its uniqueness are atomic with whatever produced the event (e.g. the 
 drain() claims a row under a lease, POSTs, and marks it delivered only after a 2xx. A worker that
 dies mid-flight leaves a lease that expires and is reclaimed. If the receiver applied an event but
 the acknowledgement was lost, the retry delivers it AGAIN: this transport is at-least-once, never
-exactly-once. Harbinger's route does not dedupe (see docs/outbound-events.md for what a repeat re-runs).
+exactly-once. The receiver has to apply each event once (see docs/outbound-events.md).
 """
 from __future__ import annotations
 
