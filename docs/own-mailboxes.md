@@ -34,6 +34,10 @@ More 422 codes: `sign_in_expired` (start again), `smtp_switched_off` (an adminis
 mailbox in the Microsoft 365 admin center), `smtp_no_passwords` (Microsoft wants its own sign-in). `sign_in_unavailable`: 422 if the
 provider is not set up, 503 if it does not answer.
 
+`POST /api/v1/mailboxes/{id}/imap-login` with `brand_id` gives the brand's own app the IMAP server and an access token, so
+that it can read answers there. The token ends within the hour. It works only for a mailbox connected this way: a stored
+password is never given out. `GET /api/v1/mailboxes` names the provider in `sign_in`, or null.
+
 If the provider ends a sign-in, the mailbox is paused with `imap_auth_failed` until its owner signs in again. An outage of the
 provider or a client secret that ran out pauses nothing: sends wait and the log says why.
 

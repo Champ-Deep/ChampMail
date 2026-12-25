@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr, StrictInt, field_validator, model_validator
 from sqlalchemy import func, select
@@ -39,6 +39,7 @@ def serialize_mailbox(m: EmailAccount, d: Optional[Domain]) -> dict:
         "hard_bounce_rate": None,
         "sends_today": m.sent_today if m.sent_today_date == _today() else 0,
         "cap": m.daily_send_limit,
+        "sign_in": mail_oauth.provider_of(m.imap_password_encrypted) if m.platform == mail_login.OWN else None,
     }
 
 
@@ -230,6 +231,32 @@ async def finish_sign_in(body: SignInFinish, session: AsyncSession = Depends(get
         return _refuse(503, "sign_in_unavailable", str(e))
     provider = mail_oauth.PROVIDERS[ticket["provider"]]
     return await _connect(session, wanted, provider.smtp, provider.imap, wanted.email, token, login)
+
+
+class LoginAsk(BaseModel):
+    brand_id: str = Field(min_length=1, max_length=64)
+
+
+@router.post("/{mailbox_id}/imap-login")
+async def imap_login(mailbox_id: UUID, body: LoginAsk, response: Response, session: AsyncSession = Depends(get_session)):
+    """What the brand's own app needs to read answers in this mailbox: an access token, good for an hour at most.
+
+    Only for a mailbox connected by signing in. A stored password is never given out.
+    """
+    m = await session.get(EmailAccount, mailbox_id)
+    d = await session.get(Domain, m.domain_id) if m and m.domain_id else None
+    if m is None or d is None or d.brand_id != body.brand_id or m.status == "retired":
+        return _refuse(404, "not_found", "mailbox not found")
+    if m.platform != mail_login.OWN or not mail_oauth.provider_of(m.imap_password_encrypted):
+        return _refuse(422, "no_sign_in", "this mailbox was connected with a password")
+    try:
+        token, _ = await mail_oauth.unlock(m.imap_password_encrypted)
+    except mail_oauth.SignInEnded as e:
+        return _refuse(409, "sign_in_ended", str(e))
+    except mail_oauth.TokenUnavailable as e:
+        return _refuse(503, "sign_in_unavailable", str(e))
+    response.headers["Cache-Control"] = "no-store"
+    return {"host": m.imap_host, "port": m.imap_port, "username": m.imap_username, "access_token": token}
 
 
 class MailboxPatch(BaseModel):
