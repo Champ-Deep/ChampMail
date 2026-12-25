@@ -33,7 +33,7 @@ def send(c, **kw):
 
 
 def canary(c, **kw):
-    return send(c, canary=True, headers={"X-ChampMail-Canary": f"run-{RUN}"}, **kw)
+    return send(c, canary=True, headers={"X-Champmail-Canary": f"run-{RUN}"}, **kw)
 
 
 def test_h1_paused_domain_refuses_normal_send_and_accepts_canary_to_a_seed(api):
@@ -54,8 +54,8 @@ def test_h1_paused_domain_refuses_normal_send_and_accepts_canary_to_a_seed(api):
     assert r.status_code == 200 and mailpit_count() == before + 1
     mid = httpx.get(f"{MAILPIT}/messages").json()["messages"][0]["ID"]
     h = httpx.get(f"{MAILPIT}/message/{mid}/headers").json()
-    print("Mailpit X-ChampMail-Canary ->", h.get("X-ChampMail-Canary"))
-    assert h["X-ChampMail-Canary"] == [f"run-{RUN}"]
+    print("Mailpit X-Champmail-Canary ->", h.get("X-Champmail-Canary"))
+    assert h["X-Champmail-Canary"] == [f"run-{RUN}"]
     assert sql("SELECT canary FROM send_dispatches WHERE message_id=:m", m=r.json()["message_id"]) == [(True,)]
 
 
