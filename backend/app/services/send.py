@@ -19,7 +19,7 @@ from typing import Callable, Optional
 from uuid import UUID
 
 import aiosmtplib
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +31,7 @@ MIN_GAP_S = 45
 JITTER_S = 90
 SMTP_TOTAL_S = 60  # `timeout` is per step, and a server can make each step last
 CANARY_DAILY_CAP = 6  # per domain per UTC day, separate from every mailbox's campaign cap
+ANSWERS_OVER_CAP = 20  # per mailbox per UTC day: people who wrote back never wait for tomorrow
 CANARY_DOMAIN_OK = ("active", "paused")  # never retired
 
 
@@ -66,12 +67,15 @@ class Claimed:
     dispatch_id: Optional[UUID] = None
 
 
-def _eligible(now: datetime, today: date):
-    """Everything a mailbox must satisfy to send, evaluated inside the claim itself."""
+def _eligible(now: datetime, today: date, answer: bool = False):
+    """Everything a mailbox must satisfy to send, evaluated inside the claim itself.
+
+    An answer to a person does not wait for the gap, and may go a little over the daily cap. It counts
+    as a send of that day, so later campaign sends make room for it."""
     under_cap = or_(
         EmailAccount.sent_today_date.is_(None),
         EmailAccount.sent_today_date != today,
-        EmailAccount.sent_today < EmailAccount.daily_send_limit,
+        EmailAccount.sent_today < EmailAccount.daily_send_limit + (ANSWERS_OVER_CAP if answer else 0),
     )
     return and_(
         EmailAccount.is_active.is_(True),
@@ -79,7 +83,7 @@ def _eligible(now: datetime, today: date):
         EmailAccount.smtp_host.is_not(None),
         EmailAccount.smtp_password_encrypted.is_not(None),
         under_cap,
-        or_(EmailAccount.next_send_at.is_(None), EmailAccount.next_send_at <= now),
+        true() if answer else or_(EmailAccount.next_send_at.is_(None), EmailAccount.next_send_at <= now),
         Domain.paused.is_not(True),
         Domain.blacklisted.is_not(True),
         Domain.send_status == "active",
@@ -130,6 +134,7 @@ async def claim_mailbox(
     payload_hash: str = "",
     retry_dispatch_id: Optional[UUID] = None,
     canary: bool = False,
+    answers: Optional[str] = None,
 ) -> Claimed:
     """Claim one send slot in a single UPDATE ... WHERE under-cap RETURNING.
 
@@ -143,6 +148,9 @@ async def claim_mailbox(
     transaction, before SMTP. A concurrent request with the same idempotency_key loses on the
     unique index, rolls its slot back and raises DuplicateKey; `retry_dispatch_id` re-uses a
     `failed` row instead of inserting (DuplicateKey if someone else already retried it).
+
+    `answers` is the message id of an earlier send that this one goes on from. Only the mailbox that sent
+    that message gets the room of an answer.
     """
     now = _now()
     today = now.date()
@@ -152,10 +160,14 @@ async def claim_mailbox(
             await session.rollback()
             raise await _diagnose(session, mailbox_id, email, brand_id, domain_id, now, today, canary=True)
     else:
-        claimed_id = await _claim_campaign_slot(session, now, today, gap_s, mailbox_id, email, brand_id, domain_id)
+        if answers and not await _sent_before(session, answers, mailbox_id):
+            await session.rollback()
+            raise SendRefused(409, "not_an_answer", "this mailbox never sent the message in in_reply_to")
+        claimed_id = await _claim_campaign_slot(session, now, today, gap_s, mailbox_id, email, brand_id, domain_id,
+                                                answer=bool(answers))
         if claimed_id is None:
             await session.rollback()
-            raise await _diagnose(session, mailbox_id, email, brand_id, domain_id, now, today)
+            raise await _diagnose(session, mailbox_id, email, brand_id, domain_id, now, today, answer=bool(answers))
     return await _record_dispatch(session, claimed_id, now, idempotency_key, payload_hash, retry_dispatch_id, canary)
 
 
@@ -188,8 +200,15 @@ async def _claim_canary_slot(session, today, mailbox_id, email, brand_id, domain
     return picked.id if took.scalar_one_or_none() is not None else None
 
 
-async def _claim_campaign_slot(session, now, today, gap_s, mailbox_id, email, brand_id, domain_id) -> Optional[UUID]:
-    elig = _eligible(now, today)
+async def _sent_before(session, message_id: str, mailbox_id) -> bool:
+    return (await session.execute(select(SendDispatch.id).where(
+        SendDispatch.message_id == message_id, SendDispatch.mailbox_id == mailbox_id,
+        SendDispatch.status.in_(("sent", "unknown")), SendDispatch.canary.is_(False)))).first() is not None
+
+
+async def _claim_campaign_slot(session, now, today, gap_s, mailbox_id, email, brand_id, domain_id,
+                               answer=False) -> Optional[UUID]:
+    elig = _eligible(now, today, answer)
     pick = (
         select(EmailAccount.id)
         .join(Domain, Domain.id == EmailAccount.domain_id)
@@ -293,7 +312,7 @@ def is_definite_refusal(exc: BaseException) -> bool:
     return isinstance(exc, aiosmtplib.SMTPResponseException) and exc.code >= 400
 
 
-async def _diagnose(session, mailbox_id, email, brand_id, domain_id, now, today, canary=False) -> SendRefused:
+async def _diagnose(session, mailbox_id, email, brand_id, domain_id, now, today, canary=False, answer=False) -> SendRefused:
     """Why nothing was claimed. Runs only on the failure path, so Python-side is fine."""
     conds = _selector(mailbox_id, email, brand_id, domain_id)
     rows = (
@@ -321,7 +340,7 @@ async def _diagnose(session, mailbox_id, email, brand_id, domain_id, now, today,
             capped = dom.canary_sends_date == today and dom.canary_sends_today >= CANARY_DAILY_CAP
             r = (3, SendRefused(429, "canary_cap", f"domain at its canary cap of {CANARY_DAILY_CAP} today") if capped
                  else SendRefused(429, "throttled", "canary slot was taken by a concurrent request", retry_after=1))
-        elif box.sent_today_date == today and box.sent_today >= box.daily_send_limit:
+        elif box.sent_today_date == today and box.sent_today >= box.daily_send_limit + (ANSWERS_OVER_CAP if answer else 0):
             r = (3, SendRefused(429, "daily_cap", f"mailbox at daily cap {box.daily_send_limit}"))
         else:
             wait = max(1, int((box.next_send_at - now).total_seconds())) if box.next_send_at else 1
