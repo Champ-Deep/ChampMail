@@ -23,9 +23,8 @@ from sqlalchemy import and_, case, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.crypto import decrypt_secret
 from app.models import Domain, EmailAccount, SendDispatch
-from app.services import mail_login, tracking
+from app.services import mail_login, mail_oauth, tracking
 
 MIN_GAP_S = 45
 JITTER_S = 90
@@ -411,7 +410,7 @@ def build_message(
 
 async def submit_smtp(box: EmailAccount, msg: EmailMessage) -> None:
     try:
-        password = decrypt_secret(box.smtp_password_encrypted)
+        password, _ = await mail_oauth.unlock(box.smtp_password_encrypted)
     except Exception as e:
         raise NotAttempted(type(e).__name__) from e
     port = box.smtp_port or 587
@@ -422,11 +421,16 @@ async def submit_smtp(box: EmailAccount, msg: EmailMessage) -> None:
             target = await mail_login.smtp_target(box.smtp_host, port)
         except mail_login.HostRefused as e:
             raise NotAttempted(str(e)) from e
+    login = {"password": password or None}
+    if isinstance(password, mail_oauth.Token):
+        async def token() -> str:
+            return password
+        login = {"oauth_token_generator": token}
     async with asyncio.timeout(SMTP_TOTAL_S):  # past it the outcome is unknown, like any other timeout
         await aiosmtplib.send(
             msg,
             username=box.smtp_username or box.email,
-            password=password or None,
             timeout=20,
+            **login,
             **target,
         )

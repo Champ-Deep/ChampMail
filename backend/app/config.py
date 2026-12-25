@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     # Local test stacks only: lets POST /mailboxes use mail servers on a private network, without TLS.
     allow_private_mail_hosts: bool = False
 
+    # "Sign in with Microsoft" and "Sign in with Google" for mailboxes: an app registered there. Blank: not offered.
+    microsoft_client_id: str = ""
+    microsoft_client_secret: str = ""
+    google_client_id: str = ""
+    google_client_secret: str = ""
+
     inboxkit_api_key: str = ""
     inboxkit_base_url: str = ""
     inboxkit_webhook_secret: str = ""
