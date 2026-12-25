@@ -1,5 +1,4 @@
-"""Sending domains. Response keys mirror Harbinger's DomainStatus (email-infra/types.ts)
-plus the health and send-accounting fields; ids and the operator gate are extras."""
+"""Sending domains. Response keys are fixed by the client, plus the health and send-accounting fields; ids and the operator gate are extras."""
 import logging
 import os
 import re
@@ -26,7 +25,7 @@ router = APIRouter(prefix="/domains", tags=["Domains"], dependencies=[Depends(re
 
 _DOMAIN_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_SENDABLE = {"ready", "sending", "warming", "active"}  # Harbinger's ACTIVE_DOMAIN_STATUSES plus our logical states
+_SENDABLE = {"ready", "sending", "warming", "active"}  # the client's names plus our logical states
 _DEFAULT_USERNAMES = ["alex", "sam", "jordan", "casey", "riley", "morgan", "taylor"]
 
 
@@ -134,20 +133,16 @@ async def list_domains(session: AsyncSession = Depends(get_session)) -> list[dic
     return [serialize_domain(d, by[d.id], health.get(d.id)) for d in domains]
 
 
+_CONTACT = ("first_name", "last_name", "email", "phone", "address", "city", "state", "zip", "country")
+
+
 def _contact() -> dict:
-    # Same env names and defaults as Harbinger's registrantContact().
-    e = os.environ.get
-    return {
-        "first_name": e("INBOXKIT_CONTACT_FIRST_NAME") or "Champions",
-        "last_name": e("INBOXKIT_CONTACT_LAST_NAME") or "Mail",
-        "email": e("INBOXKIT_CONTACT_EMAIL") or "admin@championsmail.com",
-        "phone": e("INBOXKIT_CONTACT_PHONE") or "+1.5555555555",
-        "address": e("INBOXKIT_CONTACT_ADDRESS") or "1 Market St",
-        "city": e("INBOXKIT_CONTACT_CITY") or "San Francisco",
-        "state": e("INBOXKIT_CONTACT_STATE") or "CA",
-        "zip": e("INBOXKIT_CONTACT_ZIP") or "94105",
-        "country": e("INBOXKIT_CONTACT_COUNTRY") or "US",
-    }
+    """Who a domain is registered to. Never a stand-in: a registration in a made-up name can be taken away."""
+    contact = {k: os.environ.get(f"INBOXKIT_CONTACT_{k.upper()}", "").strip() for k in _CONTACT}
+    missing = [f"INBOXKIT_CONTACT_{k.upper()}" for k, v in contact.items() if not v]
+    if missing:
+        raise HTTPException(503, f"No contact to register a domain to. Set {', '.join(missing)}")
+    return contact
 
 
 def _first(order) -> dict:
@@ -160,6 +155,7 @@ async def create_domain(body: DomainCreate, session: AsyncSession = Depends(get_
     client = get_client()
     if not client.configured:
         raise HTTPException(503, "InboxKit is not configured (INBOXKIT_API_KEY / INBOXKIT_WORKSPACE_ID)")
+    contact = _contact()  # before anything is stored or paid
     if (await session.execute(select(Domain.id).where(Domain.domain_name == body.domain))).first():
         raise HTTPException(409, "domain already exists")
     usernames = body.usernames or [
@@ -180,7 +176,7 @@ async def create_domain(body: DomainCreate, session: AsyncSession = Depends(get_
         raise HTTPException(409, "domain already exists")
     try:
         order = await client.create_order(
-            body.domain, usernames, _contact(),
+            body.domain, usernames, contact,
             redirect_url=os.environ.get("INBOXKIT_DEFAULT_REDIRECT_URL") or f"https://{body.domain}",
             platform=os.environ.get("INBOXKIT_MAILBOX_PLATFORM") or "google",
         )

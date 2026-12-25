@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # Verified endpoints (docs.inboxkit.com + live probing, 2026-07-28).
 _DOMAINS_SEARCH     = "/v1/api/domains/search"
 _DOMAINS_REGISTER   = "/v1/api/domains/register"
-_ORDERS             = "/v1/api/orders"               # path per Harbinger's client; not probed live
+_ORDERS             = "/v1/api/orders"               # not probed live
 _MAILBOXES_BUY      = "/v1/api/mailboxes/buy"
 _MAILBOXES_LIST     = "/v1/api/mailboxes/list"       # POST only (GET 404s)
 _MAILBOXES_STATUS   = "/v1/api/mailboxes/status"
@@ -195,7 +195,7 @@ class InboxKitClient:
                            contact_details: dict, redirect_url: str,
                            platform: str = "google",
                            registration_years: int = 1) -> Any:
-        """One combined domain + mailboxes order (same body as Harbinger's createOrder).
+        """One combined domain + mailboxes order.
 
         Mailboxes arrive later via the mailbox.status_changed webhook.
         """

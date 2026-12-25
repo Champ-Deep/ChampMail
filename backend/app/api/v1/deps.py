@@ -14,7 +14,7 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 
 
 def require_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> None:
-    """X-API-Key, as Harbinger's ChampMail client sends it. Empty key is allowed in development only."""
+    """X-API-Key, as the client sends it. Empty key is allowed in development only."""
     s = get_settings()
     if not s.champmail_api_key:
         if s.champmail_env.strip().lower() == "development":

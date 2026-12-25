@@ -1,4 +1,4 @@
-"""Mailboxes. Response keys mirror Harbinger's MailboxStatus (email, status) plus health and accounting."""
+"""Mailboxes. Response keys are fixed by the client, plus health and accounting."""
 import re
 from datetime import datetime
 from typing import Literal, Optional

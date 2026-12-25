@@ -1,6 +1,6 @@
 """Outbound events webhook: durable Postgres outbox, at-least-once delivery.
 
-Payload and header match Harbinger's receiver (src/app/api/email/track/route.ts):
+What the client receives:
 POST <client_url>/api/email/track  {event_type, message_id, timestamp}  x-webhook-secret
 plus a stable `Idempotency-Key: <event_type>:<message_id>` for receivers that use it.
 

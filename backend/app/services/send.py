@@ -1,6 +1,6 @@
 """Send path: atomic mailbox claim, message build, SMTP submission.
 
-Harbinger guardrails.ts values: 30/day per mailbox (column default), 45s floor
+30/day per mailbox (column default), 45s floor
 plus up to 90s jitter between sends from one mailbox.
 """
 from __future__ import annotations

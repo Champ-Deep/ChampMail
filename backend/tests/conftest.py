@@ -12,6 +12,9 @@ os.environ.setdefault("CHAMPMAIL_ENV", "development")
 # and either one must not change what the tests see.
 os.environ["CHAMPMAIL_API_KEY"] = ""  # keyless unless a test sets its own
 os.environ["INBOXKIT_API_KEY"] = "test-key"
+for _k, _v in {"FIRST_NAME": "Mira", "LAST_NAME": "Lang", "EMAIL": "mira@example.com", "PHONE": "+44.2079460000",
+               "ADDRESS": "1 Test Street", "CITY": "London", "STATE": "London", "ZIP": "N1 1AA", "COUNTRY": "GB"}.items():
+    os.environ[f"INBOXKIT_CONTACT_{_k}"] = _v
 os.environ["INBOXKIT_WORKSPACE_ID"] = "ws_test"
 # Blank or missing is a startup error now; the stack's value (if any) is kept.
 os.environ["EMAIL_ENCRYPTION_KEY"] = os.environ.get("EMAIL_ENCRYPTION_KEY", "").strip() or "test-encryption-key"

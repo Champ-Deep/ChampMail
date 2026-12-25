@@ -7,11 +7,11 @@ It has an HTTP API and no screens of its own. Your application decides who gets 
 ## What it does
 
 - **Sends** through your mailboxes over SMTP, each with its own daily limit and a pause between emails. An idempotency key keeps a repeated request from sending twice.
-- **Connects mailboxes** with a password, or by signing in with Microsoft or Google. A domain has to be proven first, with a DNS record. It can also order domains and mailboxes from InboxKit.
+- **Connects mailboxes** with a password, or by signing in with Microsoft or Google. A domain has to be proven first, with a DNS record. It can also order domains and mailboxes from InboxKit, which costs money and needs your own contact details.
 - **Reads bounces and delivery reports** in the mailbox that sent the email.
 - **Checks domains every day**: SPF, DKIM, DMARC, blocklists, bounce rate, DMARC reports and, if set up, Google Postmaster Tools.
 - **Tracks opens, clicks and opt-outs**, with an optional Cloudflare Worker on the sending domain (`edge/`).
-- **Tells your application** about each event, and tries again until it is accepted.
+- **Tells your application** about each event. It keeps trying for about a day, and stops at once if the application answers that the event itself is wrong.
 
 ## Run it on your machine
 
@@ -24,7 +24,7 @@ docker compose up -d --build --wait
 curl http://localhost:8010/healthz
 ```
 
-The API's docs are at http://localhost:8010/docs. Emails go to the bundled Mailpit at http://localhost:8025 and never leave your machine. The second line makes the two keys it needs to start. While `CHAMPMAIL_API_KEY` is empty, the API asks for no key, so set one before anyone else can reach it.
+The API's docs are at http://localhost:8010/docs. **A mailbox you connect sends real email, also from your machine.** The bundled Mailpit, a mail server that only collects, is there for the tests. The second line makes the two keys it needs to start. While `CHAMPMAIL_API_KEY` is empty, the API asks for no key, so set one before anyone else can reach it.
 
 For a server, follow [docs/production.md](docs/production.md).
 

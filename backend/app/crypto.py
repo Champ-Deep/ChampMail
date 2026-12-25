@@ -1,7 +1,6 @@
 """Credential encryption at rest.
 
-Harbinger's pattern (ChampHarbinger src/lib/crypto.ts + mailbox/registry.ts):
-one key from the environment, JSON in, one opaque token out. Fernet instead of
+One key from the environment, JSON in, one opaque token out. Fernet instead of
 raw AES-GCM because it is the Python primitive that already does nonce and
 auth tag for us.
 """
@@ -22,8 +21,7 @@ def _fernet() -> Fernet:
         # Fail closed: minting a throwaway key here would write rows nobody
         # can decrypt after a restart.
         raise RuntimeError("EMAIL_ENCRYPTION_KEY is not set")
-    # Harbinger pads the env secret to 32 bytes; hashing gives any-length
-    # secret a valid 32-byte key.
+    # Hashing turns a secret of any length into a 32-byte key.
     key = base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
     return Fernet(key)
 

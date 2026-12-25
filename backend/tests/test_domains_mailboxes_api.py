@@ -112,6 +112,16 @@ def test_order_then_webhook_imports_two_mailboxes_and_gets_match_harbinger_types
     assert api.get("/api/v1/mailboxes", params={"domain": "other.com"}).json() == []
 
 
+def test_no_domain_is_ordered_in_a_made_up_name(api, monkeypatch):
+    monkeypatch.setenv("INBOXKIT_CONTACT_PHONE", " ")
+    monkeypatch.delenv("INBOXKIT_CONTACT_CITY")
+    with respx.mock(assert_all_called=False) as mock:
+        order = mock_inboxkit(mock)
+        r = order_domain(api)
+    assert r.status_code == 503 and "INBOXKIT_CONTACT_PHONE, INBOXKIT_CONTACT_CITY" in r.text
+    assert not order.called and api.get("/api/v1/domains").json() == []
+
+
 def test_status_patches_keep_independent_holds_and_project_domain_status(api):
     with respx.mock(assert_all_called=False) as mock:
         mock_inboxkit(mock)

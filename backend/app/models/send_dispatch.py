@@ -23,7 +23,7 @@ class SendDispatch(Base):
     message_id = Column(String(998), nullable=False, unique=True)
     domain_id = Column(UUID(as_uuid=True), ForeignKey("domains.id"), nullable=False)
     mailbox_id = Column(UUID(as_uuid=True), ForeignKey("email_accounts.id"), nullable=False, index=True)
-    idempotency_key = Column(String(255), nullable=True, unique=True)  # NULL = keyless (Harbinger)
+    idempotency_key = Column(String(255), nullable=True, unique=True)  # NULL = keyless
     payload_hash = Column(String(64), nullable=False)  # conflict detection only, never a dedupe key
     status = Column(String(16), nullable=False, default="sending")
     response = Column(JSON, nullable=True)  # the 200 body, set when status == sent

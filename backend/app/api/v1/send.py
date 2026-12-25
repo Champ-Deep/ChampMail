@@ -1,4 +1,4 @@
-"""POST /api/v1/send. Request/response shape is fixed by ChampHarbinger src/lib/email/champmail.ts."""
+"""POST /api/v1/send. Clients rely on this request and response shape."""
 from __future__ import annotations
 
 import hmac
