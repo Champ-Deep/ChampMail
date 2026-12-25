@@ -90,6 +90,9 @@ def test_order_then_webhook_imports_two_mailboxes_and_gets_match_harbinger_types
         sent = json.loads(order.calls.last.request.content)["domains"][0]
         assert sent["name"] == "acme-mail.com"
         assert [m["username"] for m in sent["mailboxes"]] == ["alex", "sam"]
+        assert sent["contact_details"] == {  # InboxKit refuses an order with other names for these
+            "first_name": "Mira", "last_name": "Lang", "email": "mira@example.com", "phone": "+44.2079460000",
+            "address_line1": "1 Test Street", "city": "London", "state": "London", "postal_code": "N1 1AA", "country": "GB"}
         import_mailboxes(api)
 
     assert r.json()["order_uid"] == "ord_1" and r.json()["tracking_subdomain"] == "track.acme-mail.com"
@@ -110,6 +113,16 @@ def test_order_then_webhook_imports_two_mailboxes_and_gets_match_harbinger_types
     assert b["cap"] == 30 and b["sends_today"] == 0 and b["dnsbl_listed"] is False
     assert b["complaint_rate"] is None and b["hard_bounce_rate"] is None
     assert api.get("/api/v1/mailboxes", params={"domain": "other.com"}).json() == []
+
+
+def test_no_domain_is_ordered_in_a_made_up_name(api, monkeypatch):
+    monkeypatch.setenv("INBOXKIT_CONTACT_PHONE", " ")
+    monkeypatch.delenv("INBOXKIT_CONTACT_CITY")
+    with respx.mock(assert_all_called=False) as mock:
+        order = mock_inboxkit(mock)
+        r = order_domain(api)
+    assert r.status_code == 503 and "INBOXKIT_CONTACT_PHONE, INBOXKIT_CONTACT_CITY" in r.text
+    assert not order.called and api.get("/api/v1/domains").json() == []
 
 
 def test_status_patches_keep_independent_holds_and_project_domain_status(api):

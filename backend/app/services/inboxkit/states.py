@@ -12,7 +12,7 @@ maps the two vocabularies, so downstream code keys off LogicalState only.
 
 Verified against docs.inboxkit.com (mailbox.status_changed + domain.status_
 changed event pages) on 2026-07-28. Open question raised with the InboxKit
-team (#championsmail-inboxkit Slack): whether `throttled`/`quarantied` are
+team: whether `throttled`/`quarantied` are
 ever returned by get-mailbox-details / get-mailbox-health — until confirmed,
 we treat `suspended`/`inactive` as Quarantined and never emit Throttled from
 InboxKit alone (the send agent may set it from its own bounce-rate watching).

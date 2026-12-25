@@ -10,7 +10,7 @@ It holds no SMTP secrets and no message content.
 
 - Optional `Idempotency-Key` header and optional `idempotency_key` body field. If both are sent they
   must be equal, otherwise 422. Blank or longer than 255 characters is 422.
-- Keyless requests (ChampHarbinger) are never deduplicated. They still get a dispatch row.
+- Keyless requests are never deduplicated. They still get a dispatch row.
 - Same key and same payload after success: the stored 200 body is returned verbatim. No SMTP, no cap slot.
 - Same key, different payload: 409 `idempotency_conflict`.
 - Concurrent same-key requests: the unique index on `idempotency_key` picks one winner. A loser's slot
@@ -61,7 +61,7 @@ cannot know. It records `unknown`, keeps the cap slot spent, and never retransmi
 This is at-most-once submission per key, not exactly-once delivery. The same applies when the process dies
 while the row is `sending`, and when the final `sent` update fails after SMTP succeeded (logged as
 "sent but could not record dispatch"; the row stays `sending`). Keyless requests that end `unknown` return
-the `message_id` in the 503 body, but a keyless retry is a new send: Harbinger-style callers can double send
+the `message_id` in the 503 body, but a keyless retry is a new send: such a caller can double send
 after an ambiguous failure. Use keys.
 
 ## Operator reconciliation

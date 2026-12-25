@@ -72,12 +72,8 @@ Headers sent: `x-webhook-secret` and `Idempotency-Key: <event_type>:<message_id>
 ### Delivery guarantee: at-least-once, not exactly-once
 
 If the receiver applies an event and its response is lost, the retry sends the same event again. This cannot be
-fixed on the sender. The Sledgehammer receiver should dedupe effects on `Idempotency-Key` / (message_id,
-event_type). Harbinger's `/api/email/track` as it stands does not dedupe: a repeat re-stamps the `sent_emails` row and
-re-runs its negative-event pipeline (`recordBounce`, the `campaign_people` update, `suppress`, enrollment stop).
-The stamp and the status updates are idempotent by construction; whether `recordBounce` (it adjusts an org email
-pattern) and `suppress` tolerate a repeat was not verified here and is Harbinger's to confirm. No Harbinger change
-was made.
+fixed on the sender. So the receiver must apply
+each event once, by `Idempotency-Key` or by (message_id, event_type).
 
 ### Replaying dead events
 

@@ -4,7 +4,7 @@ The gap this fills
 ------------------
 `client.py` implements `/v1/api/domains/register` — buying a *fresh* domain
 through InboxKit, which then owns its DNS end to end. There was no path at all
-for "we already own championsmail.com, we only want to buy mailboxes on it".
+for "we already own example.com, we only want to buy mailboxes on it".
 
 That path needs InboxKit to be able to write DNS records on your domain, because
 provisioning a Google Workspace or Microsoft 365 mailbox means setting MX, SPF

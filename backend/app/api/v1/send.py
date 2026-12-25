@@ -1,4 +1,4 @@
-"""POST /api/v1/send. Request/response shape is fixed by ChampHarbinger src/lib/email/champmail.ts."""
+"""POST /api/v1/send. Clients rely on this request and response shape."""
 from __future__ import annotations
 
 import hmac
@@ -22,7 +22,7 @@ from app.services import send as svc
 
 router = APIRouter()
 _MESSAGE_ID = re.compile(r"[^\s<>@]{1,200}@[A-Za-z0-9.-]{1,100}")
-CANARY_HEADER = "X-Sledgehammer-Canary"
+CANARY_HEADER = "X-Champmail-Canary"
 log = logging.getLogger(__name__)
 
 

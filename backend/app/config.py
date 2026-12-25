@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     # HMAC key for /o and /c tracking tokens. Required everywhere: a blank or changing key would
     # silently invalidate every link already sent.
     tracking_secret: str = ""
-    # Base URL of the client (Harbinger) that receives POST <url>/api/email/track events.
+    # Base URL of the client that receives POST <url>/api/email/track events.
     champmail_client_url: str = ""
     # Shared with the edge Worker (X-Edge-Secret). Blank refuses every Worker callback.
     internal_events_secret: str = ""
@@ -41,12 +41,6 @@ class Settings(BaseSettings):
     dkim_selectors: str = ""
     # Google Postmaster Tools: the service account key JSON itself. Blank: fields stay null.
     postmaster_service_account_json: str = ""
-
-    smtp_host: str = "mailpit"
-    smtp_port: int = 1025
-    smtp_username: str = ""
-    smtp_password: str = ""
-    smtp_use_tls: bool = False
 
     # Local test stacks only: lets POST /mailboxes use mail servers on a private network, without TLS.
     allow_private_mail_hosts: bool = False
