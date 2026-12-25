@@ -90,6 +90,9 @@ def test_order_then_webhook_imports_two_mailboxes_and_gets_match_harbinger_types
         sent = json.loads(order.calls.last.request.content)["domains"][0]
         assert sent["name"] == "acme-mail.com"
         assert [m["username"] for m in sent["mailboxes"]] == ["alex", "sam"]
+        assert sent["contact_details"] == {  # InboxKit refuses an order with other names for these
+            "first_name": "Mira", "last_name": "Lang", "email": "mira@example.com", "phone": "+44.2079460000",
+            "address_line1": "1 Test Street", "city": "London", "state": "London", "postal_code": "N1 1AA", "country": "GB"}
         import_mailboxes(api)
 
     assert r.json()["order_uid"] == "ord_1" and r.json()["tracking_subdomain"] == "track.acme-mail.com"

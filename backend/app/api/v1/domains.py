@@ -133,13 +133,15 @@ async def list_domains(session: AsyncSession = Depends(get_session)) -> list[dic
     return [serialize_domain(d, by[d.id], health.get(d.id)) for d in domains]
 
 
-_CONTACT = ("first_name", "last_name", "email", "phone", "address", "city", "state", "zip", "country")
+# InboxKit's name for each part, and the setting that holds it.
+_CONTACT = {"first_name": "FIRST_NAME", "last_name": "LAST_NAME", "email": "EMAIL", "phone": "PHONE",
+            "address_line1": "ADDRESS", "city": "CITY", "state": "STATE", "postal_code": "ZIP", "country": "COUNTRY"}
 
 
 def _contact() -> dict:
     """Who a domain is registered to. Never a stand-in: a registration in a made-up name can be taken away."""
-    contact = {k: os.environ.get(f"INBOXKIT_CONTACT_{k.upper()}", "").strip() for k in _CONTACT}
-    missing = [f"INBOXKIT_CONTACT_{k.upper()}" for k, v in contact.items() if not v]
+    contact = {k: os.environ.get(f"INBOXKIT_CONTACT_{v}", "").strip() for k, v in _CONTACT.items()}
+    missing = [f"INBOXKIT_CONTACT_{v}" for k, v in _CONTACT.items() if not contact[k]]
     if missing:
         raise HTTPException(503, f"No contact to register a domain to. Set {', '.join(missing)}")
     return contact
