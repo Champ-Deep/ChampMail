@@ -2,13 +2,13 @@
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,10 @@ router = APIRouter(prefix="/domains", tags=["Domains"], dependencies=[Depends(re
 _DOMAIN_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SENDABLE = {"ready", "sending", "warming", "active"}  # the client's names plus our logical states
+# A row is stored before its paid order is sent. `ordering`: sent, no answer yet. `unconfirmed`: the answer was
+# lost, so the domain may be paid for. Both block a second order; an InboxKit webhook adopts either by name.
+ORDERING, UNCONFIRMED = "ordering", "unconfirmed"
+_ORDER_TAKES_AT_MOST = timedelta(minutes=10)  # an `ordering` row older than this belongs to a request that died
 _DEFAULT_USERNAMES = ["alex", "sam", "jordan", "casey", "riley", "morgan", "taylor"]
 
 
@@ -147,6 +151,16 @@ def _contact() -> dict:
     return contact
 
 
+def _in_doubt(d: Domain) -> bool:
+    return d.status == UNCONFIRMED or (d.status == ORDERING and d.created_at < datetime.utcnow() - _ORDER_TAKES_AT_MOST)
+
+
+async def _refused(session: AsyncSession, d: Domain) -> None:
+    """InboxKit took no order. Forget the row, unless a webhook has shown otherwise."""
+    await session.execute(delete(Domain).where(Domain.id == d.id, Domain.status == ORDERING))
+    await session.commit()
+
+
 def _first(order) -> dict:
     row = order[0] if isinstance(order, list) and order else order
     return row if isinstance(row, dict) else {}
@@ -158,23 +172,29 @@ async def create_domain(body: DomainCreate, session: AsyncSession = Depends(get_
     if not client.configured:
         raise HTTPException(503, "InboxKit is not configured (INBOXKIT_API_KEY / INBOXKIT_WORKSPACE_ID)")
     contact = _contact()  # before anything is stored or paid
-    if (await session.execute(select(Domain.id).where(Domain.domain_name == body.domain))).first():
+    known = (await session.execute(select(Domain).where(Domain.domain_name == body.domain))).scalar_one_or_none()
+    if known is not None and _in_doubt(known):
+        raise HTTPException(409, "an earlier order for this domain was never confirmed and may be paid. "
+                                 "Look in InboxKit; if it is not there, release the domain and order again")
+    if known is not None:
         raise HTTPException(409, "domain already exists")
     usernames = body.usernames or [
         _DEFAULT_USERNAMES[i] if i < len(_DEFAULT_USERNAMES) else f"outreach{i + 1}"
         for i in range(body.mailbox_count)
     ]
 
-    # Row is flushed before the paid call, committed after it: a failed order leaves no row.
+    # Committed before the paid call, so that no second request can order the same domain while this one waits or
+    # after its answer is lost. Only a clear refusal takes the row away again.
     d = Domain(
-        domain_name=body.domain, brand_id=body.brand_id, status="ordered",
+        domain_name=body.domain, brand_id=body.brand_id, status=ORDERING,
         tracking_subdomain=f"track.{body.domain}",  # full host, the per-domain tracking subdomain
         inboxkit_workspace_uid=client._workspace_id,
     )
     session.add(d)
     try:
-        await session.flush()
+        await session.commit()
     except IntegrityError:
+        await session.rollback()
         raise HTTPException(409, "domain already exists")
     try:
         order = await client.create_order(
@@ -183,17 +203,24 @@ async def create_domain(body: DomainCreate, session: AsyncSession = Depends(get_
             platform=os.environ.get("INBOXKIT_MAILBOX_PLATFORM") or "google",
         )
     except InboxKitAPIError as e:
-        await session.rollback()
         logger.error("inboxkit order for %s failed: %s", body.domain, e)
-        if e.status == 0 or e.status >= 500:
-            raise HTTPException(502, "InboxKit did not confirm the order. It may have been placed: look in InboxKit before ordering again")
-        raise HTTPException(502, f"InboxKit order failed: HTTP {e.status}")
+        if 400 <= e.status < 500 and e.status != 408:
+            await _refused(session, d)
+            raise HTTPException(502, f"InboxKit order failed: HTTP {e.status}")
+        await session.execute(update(Domain).where(Domain.id == d.id, Domain.status == ORDERING).values(status=UNCONFIRMED))
+        await session.commit()
+        raise HTTPException(502, "InboxKit did not confirm the order. It may have been placed, so this domain cannot be "
+                                 "ordered again until you have looked in InboxKit and released it")
     row = _first(order)
-    d.inboxkit_order_uid = row.get("uid") or row.get("id") or row.get("order_id")
-    if not d.inboxkit_order_uid and row.get("message"):  # a refused domain comes back with 201 and a reason
-        await session.rollback()
+    order_uid = row.get("uid") or row.get("id") or row.get("order_id")
+    if not order_uid and row.get("message"):  # a refused domain comes back with 201 and a reason
         logger.error("inboxkit refused the order for %s: %s", body.domain, row["message"])
+        await _refused(session, d)
         raise HTTPException(502, f"InboxKit refused the order: {row['message']}")
+    await session.refresh(d, with_for_update=True)  # a webhook may have moved it on while the order was answered
+    d.inboxkit_order_uid = order_uid
+    if d.status == ORDERING:
+        d.status = "ordered"
     domains = row.get("domains") or []
     if domains and isinstance(domains[0], dict):  # else the domain webhook adopts the row by name
         d.inboxkit_domain_uid = domains[0].get("uid")
@@ -226,7 +253,8 @@ class Release(BaseModel):
 async def release_domain(domain_id: str, body: Release, session: AsyncSession = Depends(get_session)) -> dict:
     """Operator only: take a domain with its connected mailboxes from a brand, so its real owner can connect it.
 
-    The rows stay for their history, under a name no domain can have. Their logins are erased.
+    Also for an order InboxKit never confirmed, once the operator has seen that it is not there: the domain can then be
+    ordered again. The rows stay for their history, under a name no domain can have. Their logins are erased.
     """
     try:
         d = await session.get(Domain, UUID(domain_id), with_for_update=True)
@@ -234,10 +262,14 @@ async def release_domain(domain_id: str, body: Release, session: AsyncSession = 
         d = None
     if d is None:
         raise HTTPException(404, "domain not found")
-    if d.infra_provider != mail_login.OWN:
-        raise HTTPException(409, "only a domain its brand connected itself can be released")
     if "#" in d.domain_name:
         raise HTTPException(409, "already released")
+    if d.infra_provider != mail_login.OWN:
+        if not _in_doubt(d):
+            raise HTTPException(409, "only a domain its brand connected itself, or an order that was never confirmed, can be released")
+        if (await session.execute(select(EmailAccount.id).where(
+                EmailAccount.domain_id == d.id, EmailAccount.platform != mail_login.OWN).limit(1))).first():
+            raise HTTPException(409, "InboxKit has delivered mailboxes for this domain, so the order went through")
     mark, reason = f"#released-{d.id.hex[:8]}", f"released: {body.reason}"
     for m in (await session.execute(select(EmailAccount).where(EmailAccount.domain_id == d.id))).scalars():
         m.email = m.name = f"{m.email}{mark}"

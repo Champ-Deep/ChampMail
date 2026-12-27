@@ -2,19 +2,20 @@
 import asyncio
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.db.postgres as pg
 from app.api.v1 import inboxkit_webhooks as wh
 from app.api.v1.deps import get_session
 from app.main import app
+from app.models.domain import Domain
 from app.models.email_account import EmailAccount
 
 IK = "https://api.inboxkit.com/v1/api"
@@ -126,18 +127,77 @@ def test_no_domain_is_ordered_in_a_made_up_name(api, monkeypatch):
     assert not order.called and api.get("/api/v1/domains").json() == []
 
 
+def order_answers(mock, **answer):
+    mock_inboxkit(mock)
+    return mock.post(f"{IK}/orders").mock(**answer)
+
+
+def statuses(c):
+    return [d["status"] for d in c.get("/api/v1/domains").json()]
+
+
 @pytest.mark.parametrize("answer, says", [
-    ({"side_effect": httpx.ReadTimeout("slow")}, "may have been placed"),
-    ({"return_value": httpx.Response(503)}, "may have been placed"),
+    ({"return_value": httpx.Response(400, json={"error": True})}, "HTTP 400"),
     ({"return_value": httpx.Response(201, json=[{"domain": "acme-mail.com", "message": "domain is taken"}])}, "domain is taken"),
 ])
-def test_an_unconfirmed_or_refused_order_is_sent_once_and_never_stored(api, answer, says):
+def test_a_refused_order_leaves_no_row_and_can_be_tried_again(api, answer, says):
+    with respx.mock(assert_all_called=False) as mock:
+        order = order_answers(mock, **answer)
+        r = order_domain(api)
+        assert r.status_code == 502 and says in r.text
+        assert order.call_count == 1 and statuses(api) == []
     with respx.mock(assert_all_called=False) as mock:
         mock_inboxkit(mock)
-        order = mock.post(f"{IK}/orders").mock(**answer)
+        assert order_domain(api).status_code == 201
+
+
+@pytest.mark.parametrize("answer", [
+    {"side_effect": httpx.ReadTimeout("slow")}, {"return_value": httpx.Response(503)}, {"return_value": httpx.Response(408)}])
+def test_an_unconfirmed_order_is_never_sent_twice_until_a_person_releases_it(api, answer):
+    with respx.mock(assert_all_called=False) as mock:
+        order = order_answers(mock, **answer)
         r = order_domain(api)
-    assert r.status_code == 502 and says in r.text
-    assert order.call_count == 1 and api.get("/api/v1/domains").json() == []
+        assert r.status_code == 502 and "may have been placed" in r.text
+        again = order_domain(api)
+        assert again.status_code == 409 and "may be paid" in again.text
+        assert order.call_count == 1 and statuses(api) == ["unconfirmed"]
+
+        d = api.get("/api/v1/domains").json()[0]
+        assert api.post(f"/api/v1/domains/{d['id']}/release", json={"reason": "not in InboxKit"}).status_code == 200
+    with respx.mock(assert_all_called=False) as mock:
+        mock_inboxkit(mock)
+        assert order_domain(api).status_code == 201
+    assert sorted(statuses(api)) == ["ordered", "unconfirmed"]  # the released row stays, under another name
+
+
+def test_an_unconfirmed_order_that_went_through_is_adopted_and_cannot_be_released(api):
+    with respx.mock(assert_all_called=False) as mock:
+        order_answers(mock, side_effect=httpx.ReadTimeout("slow"))
+        order_domain(api)
+        d = api.get("/api/v1/domains").json()[0]
+        import_mailboxes(api)  # its mailboxes arrive before the domain does
+        r = api.post(f"/api/v1/domains/{d['id']}/release", json={"reason": "looked too quickly"})
+        assert r.status_code == 409 and "went through" in r.text
+    from app.services.inboxkit.states import LogicalState
+    asyncio.run(wh._persist_domain_state(type("R", (), {
+        "uid": "dom_1", "name": "acme-mail.com", "status": LogicalState.READY.value, "native_status": "active"})))
+    assert statuses(api) == ["ready"]
+    assert api.post(f"/api/v1/domains/{d['id']}/release", json={"reason": "x"}).status_code == 409
+    assert order_domain(api).json()["detail"] == "domain already exists"
+
+
+def test_an_order_whose_request_died_is_in_doubt_only_after_a_while(api):
+    async def store(age):
+        async with api.maker() as s:
+            await s.execute(delete(Domain))
+            s.add(Domain(domain_name="acme-mail.com", brand_id="brand_1", status="ordering",
+                         created_at=datetime.utcnow() - timedelta(minutes=age)))
+            await s.commit()
+    for age, says, released in ((1, "already exists", 409), (11, "may be paid", 200)):
+        asyncio.run(store(age))
+        assert says in order_domain(api).text
+        d = api.get("/api/v1/domains").json()[0]
+        assert api.post(f"/api/v1/domains/{d['id']}/release", json={"reason": "x"}).status_code == released
 
 
 def test_status_patches_keep_independent_holds_and_project_domain_status(api):
