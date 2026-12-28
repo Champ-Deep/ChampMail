@@ -58,6 +58,11 @@ passwords for sending at the end of January 2027, so its mailboxes need the sign
 `POST /api/v1/domains/{id}/release` with a `reason` is for the operator: it takes a domain and its mailboxes away from a
 brand, so another brand that proves the domain can connect it. History stays, the stored logins are erased.
 
+The same call clears a domain order that InboxKit never confirmed (`status` is `unconfirmed`, or `ordering` for more than
+ten minutes). Such an order may be paid, so the domain cannot be ordered again until someone has looked in InboxKit and
+released it. If the order did go through, InboxKit's next event about the domain clears the state by itself; the DNS
+records that an order normally creates in Cloudflare are then still missing and have to be added by hand.
+
 Hosts must be public and must hold a valid certificate for their name. This is checked at connect time, before each
 send and before each inbox read, and the connection goes to the address that was checked. A server that answers too
 slowly is cut off. `ALLOW_PRIVATE_MAIL_HOSTS=true` lifts it for a local test stack, and production
